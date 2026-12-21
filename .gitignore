@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.venv/
+venv/
+env/
+
+# QACT workspace files — not needed by the tool
+*.qwsp
+
+# auto-cloned graphservices (from setup.sh --build-kb)
+.audioreach-graphservices/

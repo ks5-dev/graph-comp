@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "acdb-compare"
+version = "1.0.0"
+description = "AudioReach ACDB calibration file comparator"
+requires-python = ">=3.7"
+readme = "README.md"
+# No external dependencies — stdlib only
+
+[project.scripts]
+acdb-compare = "acdb_compare.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["acdb_compare*"]
+
+[tool.setuptools.package-data]
+acdb_compare = ["param_kb.json"]
