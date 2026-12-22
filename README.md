@@ -13,16 +13,17 @@ values decoded automatically from SPF API headers.
 1. [What it does](#1-what-it-does)
 2. [Requirements](#2-requirements)
 3. [Setup](#3-setup)
-4. [Quick Start](#4-quick-start)
-5. [CLI Reference](#5-cli-reference)
-6. [Identifying Your Use Case](#6-identifying-your-use-case)
-7. [Examples](#7-examples)
-8. [Reading the Output](#8-reading-the-output)
-9. [Extending the Param Knowledge Base](#9-extending-the-param-knowledge-base)
-10. [Running the Tests](#10-running-the-tests)
-11. [Project Layout](#11-project-layout)
-12. [How It Works — Technical Reference](#12-how-it-works--technical-reference)
-13. [Troubleshooting](#13-troubleshooting)
+4. [Two Ways to Use](#4-two-ways-to-use)
+5. [Quick Start — CLI](#5-quick-start--cli)
+6. [CLI Reference](#6-cli-reference)
+7. [Identifying Your Use Case](#7-identifying-your-use-case)
+8. [Examples](#8-examples)
+9. [Reading the Output](#9-reading-the-output)
+10. [Extending the Param Knowledge Base](#10-extending-the-param-knowledge-base)
+11. [Running the Tests](#11-running-the-tests)
+12. [Project Layout](#12-project-layout)
+13. [How It Works — Technical Reference](#13-how-it-works--technical-reference)
+14. [Troubleshooting](#14-troubleshooting)
 
 ---
 
@@ -67,7 +68,8 @@ bash setup.sh
 1. Verify Python 3.7+
 2. Confirm the package imports cleanly
 3. Report the bundled `param_kb.json` coverage (371 params from public SPF headers)
-4. Run all 7 built-in tests to confirm everything works
+4. Install the Claude Code skill to `~/.claude/commands/acdb-compare.md`
+5. Run all 7 built-in tests to confirm everything works
 
 **Expected output:**
 
@@ -78,6 +80,7 @@ acdb_compare — setup
   ✓  No pip dependencies (stdlib only)
   ✓  acdb_compare package imports cleanly
   ✓  Using bundled param_kb.json (371 params)
+  ✓  Skill installed → ~/.claude/commands/acdb-compare.md
   ✓  All tests passed
 
 Setup complete.
@@ -102,7 +105,49 @@ acdb-compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK
 
 ---
 
-## 4. Quick Start
+## 4. Two Ways to Use
+
+This repo provides both a **Python CLI engine** and a **Claude Code skill** that
+drives it. Use whichever fits your workflow.
+
+### A — Claude Code skill (recommended)
+
+After `bash setup.sh`, the skill is installed and available in Claude Code as
+`/acdb-compare`. Just describe what you want in plain language — Claude picks the
+right flags, runs the comparison, interprets the output, and explains the fix:
+
+```
+/acdb-compare  ACDB A is test/a/acdb_cal.acdb, ACDB B is test/b/acdb_cal.acdb.
+               Compare PCM LL playback on headphones.
+```
+
+Claude will:
+1. Run `--dump-gkvs` if the stream or device is unclear
+2. Choose `--usecase` vs `--stream-sg` based on the stream type
+3. Run the comparison with the right flags
+4. Decode every field diff and explain it in audio terms
+5. Tell you exactly what to fix in QACT
+
+**When to use:** Day-to-day debugging where you want interpretation, not just raw output.
+
+---
+
+### B — CLI engine directly
+
+Drive `python3 -m acdb_compare` yourself when you want raw output, scripting, or
+CI integration:
+
+```bash
+python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK
+python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK  --device HEADPHONES
+python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSETMIC
+```
+
+**When to use:** Scripted comparisons, CI checks, or when you already know the flags.
+
+---
+
+## 5. Quick Start — CLI
 
 ```bash
 # All device variants for PCM LL playback
@@ -129,7 +174,7 @@ python3 -m acdb_compare  --list-devices
 
 ---
 
-## 5. CLI Reference
+## 6. CLI Reference
 
 ```
 python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase <NAME>  [options]
@@ -180,7 +225,7 @@ python3 -m acdb_compare  ACDB_A  --dump-gkvs
 
 ---
 
-## 6. Identifying Your Use Case
+## 7. Identifying Your Use Case
 
 ### Standard streams — use `--usecase`
 
@@ -266,7 +311,7 @@ python3 -m acdb_compare  --list-devices
 
 ---
 
-## 7. Examples
+## 8. Examples
 
 ### Example 1 — wrong `sd_line_idx` (TEST/test1/)
 
@@ -380,7 +425,7 @@ generates the clock, the DSP is the slave). The direction is the opposite of RX 
 
 ---
 
-## 8. Reading the Output
+## 9. Reading the Output
 
 ### Report structure
 
@@ -454,7 +499,7 @@ run `--build-kb` to get the name — see [Section 9](#9-extending-the-param-know
 
 ---
 
-## 9. Extending the Param Knowledge Base
+## 10. Extending the Param Knowledge Base
 
 The bundled `param_kb.json` contains 371 param definitions parsed from the public
 [audioreach-graphservices](https://github.com/AudioReach/audioreach-graphservices)
@@ -504,7 +549,7 @@ EOF
 
 ---
 
-## 10. Running the Tests
+## 11. Running the Tests
 
 The `TEST/` directory contains three real ACDB pairs with known bugs, and a
 `run_tests.sh` script that validates the tool finds each one:
@@ -538,7 +583,7 @@ bash TEST/run_tests.sh
 
 ---
 
-## 11. Project Layout
+## 12. Project Layout
 
 ```
 graph-comp/
@@ -571,7 +616,7 @@ graph-comp/
 
 ---
 
-## 12. How It Works — Technical Reference
+## 13. How It Works — Technical Reference
 
 ### ACDB binary format
 
@@ -629,7 +674,7 @@ calibration entries.
 
 ---
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|

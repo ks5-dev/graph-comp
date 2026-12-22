@@ -1,23 +1,56 @@
 # acdb_compare — Operator Playbook
 
 Quick-reference guide for common debugging scenarios.
-See `README.md` for full CLI reference and technical details.
+See `README.md` for full reference and technical details.
 
 ---
 
-## Prerequisite
+## Two ways to invoke
 
-```bash
-cd graph-comp
-# all commands are relative to the graph-comp root
+### Via Claude Code skill (recommended)
+
+After `bash setup.sh`, type `/acdb-compare` in Claude Code and describe what you need
+in plain language. Claude picks the right flags, runs the comparison, and explains the
+findings and fix in audio terms.
+
+```
+/acdb-compare  ACDB A is path/to/a/acdb_cal.acdb,
+               ACDB B is path/to/b/acdb_cal.acdb.
+               Headphone playback works on B but not A — PCM LL.
 ```
 
----
+```
+/acdb-compare  Compare these two ACDBs for RAW_RECORD on headset mic.
+               The stream subgraph ID is 0xb0000024.
+               A: test3/a/acdb_cal.acdb   B: test3/b/acdb_cal.acdb
+```
 
-## Scenario 1 — "Playback works on B but not on A — same use case"
+**Use the skill when:** you want Claude to interpret results and tell you what to fix.
+Claude handles flag selection, output parsing, and QACT fix instructions automatically.
+
+### Via CLI directly
+
+Drive the engine yourself when scripting, running in CI, or when you already know the flags:
 
 ```bash
-# Step 1: compare all device paths for the stream
+cd graph-comp   # all commands run from here
+python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK
+```
+
+**Use the CLI when:** scripted comparisons, CI checks, or piping output to other tools.
+
+---
+
+## Scenario 1 — "Playback works on B but not on A"
+
+**Via skill:**
+```
+/acdb-compare  Compare ACDB_A (broken) vs ACDB_B (working) for PCM LL playback on speaker.
+```
+
+**Via CLI:**
+```bash
+# Step 1: compare all device paths at once
 python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK
 
 # Step 2: narrow to the failing device
@@ -29,38 +62,52 @@ python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK  --device HEA
 
 | Finding | Likely cause | Action |
 |---------|-------------|--------|
-| "MISSING from ACDB B" | Graph entry absent | Add GKV in QACT for ACDB B |
+| "MISSING from ACDB B" | Entire graph absent | Add GKV in QACT for ACDB B |
 | `PARAM_ID_I2S_INTF_CFG.sd_line_idx` differs | Wrong SD line | Fix sd_line_idx in QACT |
-| `PARAM_ID_I2S_INTF_CFG.ws_src` differs | Wrong I2S master/slave | Fix ws_src in QACT |
-| `0x08001022` byte[8] differs | MFC resampler config wrong | Fix dynamic_mode in QACT |
+| `PARAM_ID_I2S_INTF_CFG.ws_src` differs | Wrong I2S master/slave mode | Fix ws_src in QACT |
+| `0x08001022` byte[8] differs | MFC resampler dynamic_mode wrong | Fix in QACT |
 | All identical | ACDB not the issue | Check UCM, topology binary, kernel DT |
 
 ---
 
 ## Scenario 2 — "Record works on B but not on A"
 
+**Via skill:**
+```
+/acdb-compare  PCM_RECORD on headset mic — ACDB_A broken, ACDB_B working.
+```
+
+**Via CLI:**
 ```bash
 # Standard record streams
 python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_RECORD
 python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_RECORD  --device HANDSETMIC
 python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_RECORD  --device HEADSETMIC
 
-# Custom streams (RAW_RECORD, etc.) — find SG ID first
+# Custom streams (RAW_RECORD, etc.) — find stream SG ID first
 python3 -m acdb_compare  ACDB_A  --dump-gkvs | grep -i "record\|raw\|headset"
-# Note the stream subgraph ID from the topology, then:
+# Then use the stream subgraph ID:
 python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSETMIC
 ```
 
 ---
 
-## Scenario 3 — "I don't know the stream name — just find all differences"
+## Scenario 3 — "I don't know the stream name"
 
+**Via skill:**
+```
+/acdb-compare  I don't know the stream name. ACDB_A is broken for some capture use case
+               on headset mic. ACDB_B works. Help me find what differs.
+```
+Claude will run `--dump-gkvs`, identify the stream from the GKV labels, and proceed.
+
+**Via CLI:**
 ```bash
-# Step 1: see what GKVs exist in both ACDBs
+# Step 1: inspect what GKVs exist
 python3 -m acdb_compare  ACDB_A  --dump-gkvs
 python3 -m acdb_compare  ACDB_B  --dump-gkvs
 
-# Step 2: try each stream type and see what changes
+# Step 2: scan all standard stream types
 for usecase in PCM_LL_PLAYBACK PCM_DEEP_BUFFER VOIP_RX_PLAYBACK PCM_RECORD VOICE_CALL_TX; do
     echo "=== $usecase ==="
     python3 -m acdb_compare ACDB_A ACDB_B --usecase $usecase 2>&1 | \
@@ -70,16 +117,21 @@ done
 
 ---
 
-## Scenario 4 — "How do I find the stream subgraph ID for a custom stream?"
+## Scenario 4 — "Custom stream — how do I find its stream subgraph ID?"
 
+**Via skill:**
+```
+/acdb-compare  I have a RAW_RECORD stream that isn't a standard stream type.
+               How do I find its stream subgraph ID in ACDB_B?
+```
+
+**Via CLI:**
 ```bash
-# Dump all GKVs from a known-good (working) ACDB
+# Option A: dump-gkvs + grep
 python3 -m acdb_compare  ACDB_B  --dump-gkvs
 
-# Each GKV's pool blob contains its topology — the stream subgraph
-# is typically one of the 0xb0xxxxxx IDs. Cross-reference with
-# the platform's subgraph ID table or use:
-python3 -c "
+# Option B: print subgraph IDs for every GKV
+python3 - <<'EOF'
 import sys; sys.path.insert(0,'.')
 from acdb_compare.acdb_parser import parse, gkv_subgraph_ids
 from acdb_compare.kvh2xml_defs import gkv_signature
@@ -88,41 +140,55 @@ for e in acdb.gkv_entries:
     sg_ids = gkv_subgraph_ids(e.pool_data)
     print(gkv_signature(e.kvs))
     print('  subgraphs:', sorted(hex(x) for x in sg_ids))
-"
+EOF
+```
+
+Cross-reference the `0xb0xxxxxx` IDs with your platform's subgraph table, then:
+```bash
+python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSETMIC
 ```
 
 ---
 
-## Scenario 5 — "Adding a new platform — does its ACDB match the reference?"
+## Scenario 5 — "New platform ACDB — does it match the reference?"
 
+**Via skill:**
+```
+/acdb-compare  New platform ACDB is at new_platform/acdb_cal.acdb.
+               Reference is qcs9100/acdb_cal.acdb.
+               Check PCM LL playback, PCM record, and voice call.
+```
+
+**Via CLI:**
 ```bash
-# Compare new platform ACDB against a known-good reference
 REFERENCE=audioreach-conf/qcom/qli/qcs9100/acdbdata/acdb_cal.acdb
-NEW_PLATFORM=path/to/new_platform/acdb_cal.acdb
+NEW=path/to/new_platform/acdb_cal.acdb
 
-python3 -m acdb_compare  $NEW_PLATFORM  $REFERENCE  --usecase PCM_LL_PLAYBACK
-python3 -m acdb_compare  $NEW_PLATFORM  $REFERENCE  --usecase PCM_RECORD
-python3 -m acdb_compare  $NEW_PLATFORM  $REFERENCE  --usecase VOICE_CALL_RX
+python3 -m acdb_compare  $NEW  $REFERENCE  --usecase PCM_LL_PLAYBACK
+python3 -m acdb_compare  $NEW  $REFERENCE  --usecase PCM_RECORD
+python3 -m acdb_compare  $NEW  $REFERENCE  --usecase VOICE_CALL_RX
 ```
 
 ---
 
 ## Scenario 6 — "Param shows as 0x08001022 — I want its name"
 
-The param `0x08001022` (PARAM_ID_MFC_RESAMPLER_CFG) is not in the public
-audioreach-graphservices headers. Add the internal Qualcomm SPF headers and rebuild:
+**Via skill:**
+```
+/acdb-compare  The comparison shows param=0x08001022. Can you tell me what it is?
+```
+Claude will decode the byte values and name it based on known structure
+(PARAM_ID_MFC_RESAMPLER_CFG: resampler_type, use_hw_rs, dynamic_mode, delay_type).
 
+**To add the name to the KB** (requires internal Qualcomm SPF headers):
 ```bash
-python3 -m acdb_compare \
-    --build-kb \
-    --graphservices /path/to/internal-audioreach-graphservices
+bash setup.sh --graphservices /path/to/internal-audioreach-graphservices
 
-# Verify new params were picked up
+# Verify
 python3 -c "
 import sys; sys.path.insert(0,'.')
 from acdb_compare.spf_api import auto_find_db
-db = auto_find_db()
-print(db.param_name(0x08001022))
+print(auto_find_db().param_name(0x08001022))
 "
 ```
 
@@ -138,25 +204,26 @@ print(db.param_name(0x08001022))
 
     --- Tag calibration (MTLU/MTDE/MTDO) ---
     Module miid=0x0000404c  (1 tag param(s) differ):
-    [~CHANGED] miid=0x0000404c param=PARAM_ID_I2S_INTF_CFG  tag=[ckv:1]  12B  (1 byte(s) differ)
+    [~CHANGED] miid=0x0000404c param=PARAM_ID_I2S_INTF_CFG  tag=[ckv:1]  12B
                field: sd_line_idx: I2S_SD1(2) → I2S_SD0(1)
                       ─────────────────────────────────────
                       struct field name    value in A   value in B (working)
 ```
 
-- **GKV label** — the full graph key vector; each term is a KV name (stream, device, instance, post-proc)
-- **tag=[ckv:N]** — the CKV variant this calibration applies to (0=default, 1=alternate)
-- **miid** — module instance ID (unique within the graph)
+- **GKV label** — stream type, device, instance, post-processing variant
+- **three cal paths** — Default (init-time), Tag (hardware config), SG-pair (connection)
+- **tag=[ckv:N]** — CKV variant (0=default, 1=alternate media format)
+- **miid** — module instance ID (which hardware block is misconfigured)
 - **param** — parameter name from SPF headers, or hex ID if unknown
-- **field: X → Y** — struct field that changed, with enum value names where known
+- **field: X → Y** — struct field with enum value names decoded
 
 ---
 
 ## All Use Cases and Devices
 
 ```bash
-python3 -m acdb_compare --list-usecases
-python3 -m acdb_compare --list-devices
+python3 -m acdb_compare  --list-usecases
+python3 -m acdb_compare  --list-devices
 ```
 
 ---
@@ -165,9 +232,10 @@ python3 -m acdb_compare --list-devices
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| "No GKV entries found" for `--usecase` | Stream type not standard KV | Use `--stream-sg` with the stream SG ID |
-| "No GKV entries found" for `--stream-sg + --device` | That device has no GKV with this stream SG | Drop `--device` and check all device paths |
-| `0x08XXXXXX` shown instead of param name | Param not in `param_kb.json` | Add internal headers + run `--build-kb` |
+| "No GKV entries found" for `--usecase` | Stream not a standard KV | Use `--stream-sg` with the stream SG ID |
+| "No GKV entries found" for `--stream-sg + --device` | That device has no GKV with this stream SG | Drop `--device`, check all paths |
+| `0x08XXXXXX` instead of param name | Param not in `param_kb.json` | Add internal headers + `bash setup.sh --graphservices PATH` |
 | All params identical, still failing | ACDB is not the issue | Check UCM, topology `.bin`, kernel DT, codec driver |
-| Large size difference (e.g. 52B → 86268B) | Different number of modules/subgraphs | Topology mismatch — check tplg binary |
-| Self-comparison shows changes | Bug in the tool | File an issue |
+| Large size difference (e.g. 52B → 86268B) | Different number of modules | Topology mismatch — check tplg binary |
+| `/acdb-compare` not found in Claude Code | Skill not installed | Run `bash setup.sh` or copy `commands/acdb-compare.md` to `~/.claude/commands/` |
+| Self-comparison shows changes | Tool regression | File an issue at https://github.com/ks5-dev/graph-comp |
