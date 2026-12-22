@@ -5,12 +5,14 @@
 #   1. Checks Python 3.7+
 #   2. Optionally rebuilds param_kb.json from audioreach-graphservices headers
 #      (the bundled KB has 371 public params; internal Qualcomm headers add more)
-#   3. Runs the test suite to confirm everything works
+#   3. Installs the Claude Code skill (commands/acdb-compare.md → ~/.claude/commands/)
+#   4. Runs the test suite to confirm everything works
 #
 # Usage:
 #   bash setup.sh                          # check + test only (use bundled KB)
 #   bash setup.sh --build-kb               # auto-clone audioreach-graphservices + rebuild KB
 #   bash setup.sh --graphservices PATH     # rebuild KB from an existing local clone
+#   bash setup.sh --skip-skill             # skip Claude Code skill installation
 #   bash setup.sh --help
 
 set -euo pipefail
@@ -28,6 +30,7 @@ BUILD_KB=false
 GRAPHSERVICES_PATH=""
 GRAPHSERVICES_URL="https://github.com/AudioReach/audioreach-graphservices.git"
 SKIP_TESTS=false
+SKIP_SKILL=false
 
 usage() {
     echo "Usage: bash setup.sh [OPTIONS]"
@@ -36,9 +39,10 @@ usage() {
     echo "  --build-kb                Clone audioreach-graphservices and rebuild param_kb.json"
     echo "  --graphservices PATH      Use an existing local clone to rebuild param_kb.json"
     echo "  --skip-tests              Skip the test suite"
+    echo "  --skip-skill              Skip Claude Code skill installation"
     echo "  --help                    Show this message"
     echo ""
-    echo "Without options: verifies Python version and runs tests using the bundled param_kb.json."
+    echo "Without options: verifies Python version, installs the Claude Code skill, and runs tests."
     exit 0
 }
 
@@ -47,6 +51,7 @@ while [[ $# -gt 0 ]]; do
         --build-kb)       BUILD_KB=true; shift;;
         --graphservices)  GRAPHSERVICES_PATH="$2"; BUILD_KB=true; shift 2;;
         --skip-tests)     SKIP_TESTS=true; shift;;
+        --skip-skill)     SKIP_SKILL=true; shift;;
         --help|-h)        usage;;
         *) echo "Unknown option: $1"; usage;;
     esac
@@ -146,9 +151,29 @@ print(len(data))
     fi
 fi
 
-# ── 4. Test suite ─────────────────────────────────────────────────────────────
+# ── 4. Claude Code skill installation ────────────────────────────────────────
 echo ""
-echo -e "${BOLD}[4] Test suite${NC}"
+echo -e "${BOLD}[4] Claude Code skill (acdb-compare)${NC}"
+
+SKILL_SRC="commands/acdb-compare.md"
+SKILL_DST_DIR="${HOME}/.claude/commands"
+SKILL_DST="${SKILL_DST_DIR}/acdb-compare.md"
+
+if [[ "$SKIP_SKILL" == true ]]; then
+    warn "Skill installation skipped (--skip-skill)"
+elif [[ ! -f "$SKILL_SRC" ]]; then
+    warn "commands/acdb-compare.md not found — skipping skill installation."
+else
+    mkdir -p "$SKILL_DST_DIR"
+    cp "$SKILL_SRC" "$SKILL_DST"
+    ok "Skill installed → $SKILL_DST"
+    info "In Claude Code, use it as: /acdb-compare"
+    info "Example: /acdb-compare compare ACDB_A and ACDB_B for PCM_LL_PLAYBACK on HEADPHONES"
+fi
+
+# ── 5. Test suite ─────────────────────────────────────────────────────────────
+echo ""
+echo -e "${BOLD}[5] Test suite${NC}"
 
 if [[ "$SKIP_TESTS" == true ]]; then
     warn "Tests skipped (--skip-tests)"
