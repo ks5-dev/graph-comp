@@ -523,9 +523,30 @@ run `--build-kb` to get the name — see [Section 9](#9-extending-the-param-know
 
 ## 10. Patching a New Platform ACDB
 
-Use the patcher when you have an existing reference ACDB (e.g. from the nearest
-same-SoC platform) and need to create a new platform's ACDB by changing its
-hardware interface parameters.
+### The correct porting model
+
+Porting an ACDB to a new platform has two layers:
+
+**Layer A — SoC base**: Start from the existing ACDB of the same SoC family.
+It has the right DSP graph structure for that hardware.
+
+**Layer B — Codec GKV sync**: The new platform may use a different codec than the base.
+Find another platform that uses the same codec. Read its PAL configs (resourcemanager.xml,
+usecaseKvManager.xml) to identify which GKVs are active for each use case. Compare those
+GKVs against the target ACDB and sync the differences.
+
+The PAL configs are the authoritative source for which GKVs are active — never guess.
+Map `snd_device_name` from resourcemanager.xml to the ACDB `--device` flag, and read
+usecaseKvManager.xml for stream type mappings.
+
+Use `--dump-gkvs` and `--usecase --device` to compare GKVs. The patcher commands
+(`--sync-params-from` and `--patch-i2s`) handle same-size param differences. QACT
+handles missing GKVs and stub → full graph replacements.
+
+---
+
+Use the patcher when the GKV already exists in both source and target (same graph
+structure) and you need to change specific parameter values.
 
 ### Generic param sync from a reference
 

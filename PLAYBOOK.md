@@ -163,36 +163,62 @@ python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSE
 
 ---
 
-## Scenario 5 — "Porting to a new platform — which ACDB do I start from?"
+## Scenario 5 — "Porting a new platform — GKV-level sync from a working reference"
 
-**Via skill (recommended for new platform bring-up):**
+The correct porting model has two layers:
+- **SoC base** — start from the existing ACDB of the same SoC family (it has the right DSP graph structure)
+- **Codec GKV sync** — find another platform with the same codec, read its PAL configs to identify which GKVs are active, compare those GKVs against the target, and sync
+
+**Via skill (recommended):**
 ```
-/acdb-port  New platform: draco-monaco (SoC: qcs8300, codec: max98091).
-            m4 backends:
-              TERTIARY_MI2S_RX — LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_TERTIARY, SD_LINE_IDX_I2S_SD0
-              TERTIARY_MI2S_TX — LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_TERTIARY, SD_LINE_IDX_I2S_SD1
-              VA_CODEC_DMA_TX_0 — LPAIF_INTF_TYPE_VA
-            Active PAL devices: DEVICERX_DEFAULT, HEADPHONES, HANDSETMIC, ANALOG_MIC, DIGITAL_MIC.
-            Available ACDBs are under audioreach-conf/qcom/qli/.
+/acdb-port  New platform: draco-monaco (SoC: qcs8300 / monaco family, codec: max98091).
+            Target ACDB: audioreach-conf/qcom/qli/qcs8300/acdbdata/acdb_cal.acdb
+            New platform PAL configs: audioreach-pal/configs/qcom/IoT/monaco_draco/
+            Available ACDBs: audioreach-conf/qcom/qli/
 ```
 
 Claude will:
-1. Run `--dump-gkvs` on all candidate ACDBs to check GKV presence
-2. Check which candidates have the I2S module (`PARAM_ID_I2S_INTF_CFG`)
-3. Select the best reference (same SoC + codec with I2S module)
-4. Decode the reference's current I2S params
-5. Diff against your m4 targets
-6. Produce a QACT field-by-field checklist
+1. Read the new platform's resourcemanager.xml → identify active PAL devices → map to ACDB device keys
+2. Scan available ACDBs for one using max98091 with non-stub GKVs for those devices
+3. For each active GKV: compare target vs reference with `--usecase X --device Y`
+4. Report per-GKV: MISSING (needs QACT) / CHANGED-I2S-only (use `--patch-i2s`) / CHANGED-codec-params (use `--sync-params-from`) / IDENTICAL
+5. Produce exact actions per GKV
 
-**Key principle**: the reference ACDB must have the I2S module in its DSP graphs.
-An ACDB with the right GKV keys but no I2S module (e.g. one built for a CodecDMA
-platform) requires full graph reconstruction in QACT — not just param patching.
+**Via CLI:**
+```bash
+# Step 1: identify active GKVs from PAL RM XML
+grep 'snd_device_name\|PAL_DEVICE' resourcemanager_draco.xml
 
-After QACT edits, verify with:
+# Step 2: find codec-matching reference — check GKV presence and pool sizes
+for acdb in audioreach-conf/qcom/qli/*/acdbdata/acdb_cal.acdb; do
+    echo "=== $(dirname $acdb | xargs dirname | xargs basename) ==="
+    python3 -m acdb_compare $acdb --dump-gkvs 2>&1 | \
+        grep -E 'PCM_LL.*HEADPHONE|PCM_RECORD.*HANDSET|pool:' | head -6
+done
+
+# Step 3: compare target vs codec-matching reference per GKV
+python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK  --device HEADPHONES
+python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_RECORD        --device HANDSETMIC
+python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_RECORD        --device DIGITAL_MIC
+
+# Step 4a: if only I2S interface params differ — patch directly from m4 values
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+
+# Step 4b: if codec calibration params differ — sync from reference
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
+
+# Step 5: verify — only I2S params should differ between OUT and REF
+python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
+    | grep -E 'SUMMARY|VERDICT|I2S_INTF'
 ```
-/acdb-compare  Verify new_platform/acdb_cal.acdb against reference_platform/acdb_cal.acdb
-               for PCM_LL_PLAYBACK + DEVICERX_DEFAULT. Only I2S interface params should differ.
-```
+
+**What `--sync-params-from` does**: copies every `(miid, param_id, ckv)` from REF
+that exists in TARGET with the same byte size — across all GKVs globally, no use case
+filter. It syncs codec calibration, DSP params, everything. Params where sizes differ
+(stub graphs) are reported as "size mismatch" and require QACT.
+
+**What it cannot do**: add missing GKVs or replace stub graphs. Those need QACT.
 
 ---
 
