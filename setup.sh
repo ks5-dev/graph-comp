@@ -153,22 +153,32 @@ fi
 
 # ── 4. Claude Code skill installation ────────────────────────────────────────
 echo ""
-echo -e "${BOLD}[4] Claude Code skill (acdb-compare)${NC}"
+echo -e "${BOLD}[4] Claude Code skills${NC}"
 
-SKILL_SRC="commands/acdb-compare.md"
 SKILL_DST_DIR="${HOME}/.claude/commands"
-SKILL_DST="${SKILL_DST_DIR}/acdb-compare.md"
 
 if [[ "$SKIP_SKILL" == true ]]; then
     warn "Skill installation skipped (--skip-skill)"
-elif [[ ! -f "$SKILL_SRC" ]]; then
-    warn "commands/acdb-compare.md not found — skipping skill installation."
 else
     mkdir -p "$SKILL_DST_DIR"
-    cp "$SKILL_SRC" "$SKILL_DST"
-    ok "Skill installed → $SKILL_DST"
-    info "In Claude Code, use it as: /acdb-compare"
-    info "Example: /acdb-compare compare ACDB_A and ACDB_B for PCM_LL_PLAYBACK on HEADPHONES"
+
+    # acdb-compare: debug — diff two ACDBs for a known use case
+    if [[ -f "commands/acdb-compare.md" ]]; then
+        cp "commands/acdb-compare.md" "${SKILL_DST_DIR}/acdb-compare.md"
+        ok "Skill installed → ${SKILL_DST_DIR}/acdb-compare.md"
+        info "Use as: /acdb-compare  (debug: diff two ACDBs, explain what broke)"
+    else
+        warn "commands/acdb-compare.md not found — skipping"
+    fi
+
+    # acdb-port: porting — discover reference, produce QACT checklist for new platform
+    if [[ -f "commands/acdb-port.md" ]]; then
+        cp "commands/acdb-port.md" "${SKILL_DST_DIR}/acdb-port.md"
+        ok "Skill installed → ${SKILL_DST_DIR}/acdb-port.md"
+        info "Use as: /acdb-port    (port: find reference ACDB, produce QACT checklist)"
+    else
+        warn "commands/acdb-port.md not found — skipping"
+    fi
 fi
 
 # ── 5. Test suite ─────────────────────────────────────────────────────────────
@@ -191,10 +201,14 @@ fi
 echo ""
 echo -e "${BOLD}Setup complete.${NC}"
 echo ""
-echo "Quick start:"
+echo "Quick start (CLI):"
 echo "  python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK"
 echo "  python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK  --device HEADPHONES"
-echo "  python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSETMIC"
+echo "  python3 -m acdb_compare  ACDB_A  --dump-gkvs"
+echo ""
+echo "Claude Code skills:"
+echo "  /acdb-compare   debug: diff two ACDBs, explain what broke, give QACT fix"
+echo "  /acdb-port      port:  find reference ACDB, produce QACT checklist for new platform"
 echo ""
 echo "See README.md and PLAYBOOK.md for more."
 echo ""

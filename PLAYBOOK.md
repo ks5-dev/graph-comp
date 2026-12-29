@@ -5,6 +5,19 @@ See `README.md` for full reference and technical details.
 
 ---
 
+## Skills overview
+
+Two Claude Code skills ship with this tool:
+
+| Skill | When to use |
+|-------|------------|
+| `/acdb-compare` | **Debug** — something is broken on a platform that already has an ACDB. Compare two files, explain what differs, give QACT fix instructions. |
+| `/acdb-port` | **Port** — bringing up a new platform. No target ACDB yet. Discover the right reference ACDB, extract I2S params, produce a QACT checklist to create the target. |
+
+Both skills drive the same `python3 -m acdb_compare` tool. Neither modifies the tool itself.
+
+---
+
 ## Two ways to invoke
 
 ### Via Claude Code skill (recommended)
@@ -150,7 +163,40 @@ python3 -m acdb_compare  ACDB_A  ACDB_B  --stream-sg 0xb0000024  --device HEADSE
 
 ---
 
-## Scenario 5 — "New platform ACDB — does it match the reference?"
+## Scenario 5 — "Porting to a new platform — which ACDB do I start from?"
+
+**Via skill (recommended for new platform bring-up):**
+```
+/acdb-port  New platform: draco-monaco (SoC: qcs8300, codec: max98091).
+            m4 backends:
+              TERTIARY_MI2S_RX — LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_TERTIARY, SD_LINE_IDX_I2S_SD0
+              TERTIARY_MI2S_TX — LPAIF_INTF_TYPE_LPAIF, I2S_INTF_TYPE_TERTIARY, SD_LINE_IDX_I2S_SD1
+              VA_CODEC_DMA_TX_0 — LPAIF_INTF_TYPE_VA
+            Active PAL devices: DEVICERX_DEFAULT, HEADPHONES, HANDSETMIC, ANALOG_MIC, DIGITAL_MIC.
+            Available ACDBs are under audioreach-conf/qcom/qli/.
+```
+
+Claude will:
+1. Run `--dump-gkvs` on all candidate ACDBs to check GKV presence
+2. Check which candidates have the I2S module (`PARAM_ID_I2S_INTF_CFG`)
+3. Select the best reference (same SoC + codec with I2S module)
+4. Decode the reference's current I2S params
+5. Diff against your m4 targets
+6. Produce a QACT field-by-field checklist
+
+**Key principle**: the reference ACDB must have the I2S module in its DSP graphs.
+An ACDB with the right GKV keys but no I2S module (e.g. one built for a CodecDMA
+platform) requires full graph reconstruction in QACT — not just param patching.
+
+After QACT edits, verify with:
+```
+/acdb-compare  Verify new_platform/acdb_cal.acdb against reference_platform/acdb_cal.acdb
+               for PCM_LL_PLAYBACK + DEVICERX_DEFAULT. Only I2S interface params should differ.
+```
+
+---
+
+## Scenario 6 — "New platform ACDB — does it match the reference?"
 
 **Via skill:**
 ```
