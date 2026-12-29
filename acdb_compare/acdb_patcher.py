@@ -1,34 +1,43 @@
 """
-ACDB I2S interface parameter patcher.
+ACDB parameter patcher.
 
-Patches PARAM_ID_I2S_INTF_CFG in an ACDB binary by modifying the POOL chunk
-bytes in-place.  Because the struct size is fixed at 12 bytes, no index chunks
-(MTDO, MTDE, MTLU, GKVL) need to change — the file size stays identical.
+Patches ACDB calibration parameters by copying values from a reference ACDB
+into a target ACDB in-place.  Because only fixed-size params are patched, no
+index chunks (MTDO, MTDE, MTLU, GKVL) need to change — file size stays identical.
 
-Workflow
---------
-1. Scan MTLU/MTDE/MTDO to collect every pool byte offset that holds a
-   PARAM_ID_I2S_INTF_CFG struct.
-2. For each pool offset, determine whether the subgraph it belongs to is used
-   by playback GKVs, capture GKVs, or both — by walking GKV topology blobs.
-3. Apply the caller-specified lpaif_type, intf_idx, sd_line (separate values
-   for RX/playback and TX/capture), and ws_src to each pool entry.
-4. If a pool entry is shared between playback and capture and they require
-   different sd_line values, duplicate the entry at the end of POOL, update
-   the relevant MTDO pointer, and adjust chunk/file sizes.
+Two modes
+---------
+--sync-params-from REF.acdb [--param PARAM_ID]
+    Copy every tag and default calibration param from REF that exists in TARGET
+    with the same size.  Optional --param filters to one specific param_id.
+    Use this to port hardware interface params (I2S, codec) from a reference
+    platform to a new platform.
 
-CLI (via __main__.py --patch-i2s):
-    python3 -m acdb_compare  IN.acdb  OUT.acdb  --patch-i2s \
-        --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
-    python3 -m acdb_compare  IN.acdb  --patch-i2s --dry-run \
-        --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+--patch-i2s (legacy convenience wrapper around --sync-params-from)
+    Patches PARAM_ID_I2S_INTF_CFG using explicit field values on the command
+    line instead of sourcing from a reference file.  Kept for backwards
+    compatibility.
+
+What can and cannot be patched in-place
+----------------------------------------
+CAN:   Any param that already exists in TARGET with the same byte size as in REF.
+       The pool bytes are overwritten; all index offsets stay valid.
+CANNOT: Params that are stubs (e.g. 44-byte DIGITAL_MIC graph vs 60 kB full graph).
+       Stub → full graph requires adding entirely new POOL data and updating
+       CDDE/CDDO/MTDE/MTDO indexes.  Use QACT for those.
+
+Usage:
+    python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
+    python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb \\
+        --param 0x08001019
+    python3 -m acdb_compare  TARGET.acdb  --sync-params-from  REF.acdb  --dry-run
 """
 
 import struct
 from typing import Dict, List, Optional, Set, Tuple
 
 from .acdb_parser import AcdbFile, parse, gkv_subgraph_ids
-
+from .spf_api import auto_find_db
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -36,7 +45,7 @@ from .acdb_parser import AcdbFile, parse, gkv_subgraph_ids
 
 PARAM_ID_I2S_INTF_CFG = 0x08001019   # 12-byte struct: lpaif(u32) intf(u32) sd(u16) ws(u16)
 
-# Stream KV values that mark a GKV as playback (RX direction)
+# Stream KV values that identify GKVs as playback (RX)
 _PLAYBACK_KVS: Set[int] = {
     0xa100000e,  # PCM_LL_PLAYBACK
     0xa1000001,  # PCM_DEEP_BUFFER
@@ -46,8 +55,7 @@ _PLAYBACK_KVS: Set[int] = {
     0xa1000011,  # HFP_RX_PLAYBACK
     0xa1000006,  # PCM_ULL_PLAYBACK
 }
-
-# Stream KV values that mark a GKV as capture (TX direction)
+# Stream KV values that identify GKVs as capture (TX)
 _CAPTURE_KVS: Set[int] = {
     0xb1000001,  # PCM_RECORD
     0xb1000002,  # PCM_ULL_RECORD
@@ -55,40 +63,33 @@ _CAPTURE_KVS: Set[int] = {
     0xb1000003,  # VOICE_UI
 }
 
-
 # ---------------------------------------------------------------------------
-# Helper: decode / encode the 12-byte I2S struct
-# ---------------------------------------------------------------------------
-
-def decode_i2s_cfg(data: bytes) -> Tuple[int, int, int, int]:
-    """Return (lpaif_type, intf_idx, sd_line_idx, ws_src)."""
-    lt, ii = struct.unpack_from("<II", data, 0)
-    sd, ws = struct.unpack_from("<HH", data, 8)
-    return lt, ii, sd, ws
-
-
-def encode_i2s_cfg(lpaif_type: int, intf_idx: int,
-                   sd_line_idx: int, ws_src: int) -> bytes:
-    return struct.pack("<IIHH", lpaif_type, intf_idx, sd_line_idx, ws_src)
-
-
-# ---------------------------------------------------------------------------
-# Step 1: collect all PARAM_ID_I2S_INTF_CFG pool offsets from MTLU/MTDE/MTDO
+# Low-level: collect tag/default param pool offsets from a parsed ACDB
 # ---------------------------------------------------------------------------
 
-def _collect_i2s_pool_offsets(chunks: Dict[str, bytes]
-                               ) -> List[Tuple[int, int, Tuple]]:
+# Key: (miid, param_id, ckv_tuple) where ckv_tuple is the MTLU key for tag params
+# or the special sentinel () for default params (CDDE/CDDO).
+_ParamKey = Tuple[int, int, Tuple]
+
+
+def _collect_tag_param_offsets(chunks: Dict[str, bytes],
+                                param_filter: Optional[int] = None
+                                ) -> Dict[_ParamKey, int]:
     """
-    Return a list of (pool_off, miid, ckv_tuple) for every MTDE entry that
-    names PARAM_ID_I2S_INTF_CFG, with the matching MTDO pool byte offset.
+    Scan MTLU/MTDE/MTDO and return a dict:
+        (miid, param_id, ckv_tuple) → pool_byte_offset
+    for every tag calibration parameter.
+
+    pool_byte_offset points to the [param_size: u32][data...] record in POOL.
+    If param_filter is set, only return entries for that param_id.
     """
     mtlu = chunks.get("MTLU", b"")
     mtde = chunks.get("MTDE", b"")
     mtdo = chunks.get("MTDO", b"")
     if not mtlu or not mtde or not mtdo:
-        return []
+        return {}
 
-    hits: List[Tuple[int, int, Tuple]] = []
+    result: Dict[_ParamKey, int] = {}
     n = len(mtlu) // 4
     vals = struct.unpack_from(f"<{n}I", mtlu)
     p = 0
@@ -128,56 +129,87 @@ def _collect_i2s_pool_offsets(chunks: Dict[str, bytes]
                 miid = struct.unpack_from("<I", mtde, mtde_off + 4 + i * 8)[0]
                 pid  = struct.unpack_from("<I", mtde, mtde_off + 4 + i * 8 + 4)[0]
                 pool_off = struct.unpack_from("<I", mtdo, mtdo_off + 4 + i * 4)[0]
-                if pid == PARAM_ID_I2S_INTF_CFG:
-                    hits.append((pool_off, miid, kvs))
 
-    return hits
+                if param_filter is not None and pid != param_filter:
+                    continue
+
+                key: _ParamKey = (miid, pid, kvs)
+                result.setdefault(key, pool_off)   # first occurrence wins
+
+    return result
 
 
-# ---------------------------------------------------------------------------
-# Step 2: map subgraph IDs to playback / capture direction via GKV topology
-# ---------------------------------------------------------------------------
-
-def _build_sg_direction(acdb: AcdbFile) -> Dict[int, str]:
+def _collect_default_param_offsets(chunks: Dict[str, bytes],
+                                    param_filter: Optional[int] = None
+                                    ) -> Dict[_ParamKey, int]:
     """
-    Return sg_id → 'playback' | 'capture' | 'both'.
-    Unknown subgraphs (e.g. voice) are omitted.
+    Scan CSLU/CDDE/CDDO and return a dict:
+        (miid, param_id, ()) → pool_byte_offset
+    for every default calibration parameter.
     """
-    sg_dir: Dict[int, str] = {}
+    cdde = chunks.get("CDDE", b"")
+    cddo = chunks.get("CDDO", b"")
+    cslu = chunks.get("CSLU", b"")
+    if not cdde or not cddo:
+        return {}
 
-    for gkv in acdb.gkv_entries:
-        kv_set = set(gkv.kvs)
-        is_play = bool(kv_set & _PLAYBACK_KVS)
-        is_cap  = bool(kv_set & _CAPTURE_KVS)
-        if not is_play and not is_cap:
-            continue
+    result: Dict[_ParamKey, int] = {}
 
-        for sg_id in gkv_subgraph_ids(gkv.pool_data):
-            prev = sg_dir.get(sg_id)
-            new  = "playback" if is_play else "capture"
-            if prev is None:
-                sg_dir[sg_id] = new
-            elif prev != new:
-                sg_dir[sg_id] = "both"
+    # Build ordered cddo byte offsets from CSLU
+    cddo_offsets: List[int] = []
+    if cslu and len(cslu) >= 4:
+        n_cs = len(cslu) // 4
+        vals_cs = struct.unpack_from(f"<{n_cs}I", cslu)
+        p = 1
+        while p < n_cs:
+            sg_id = vals_cs[p]
+            if (sg_id >> 24) != 0xB0:
+                break
+            num_ckv = vals_cs[p + 1]
+            p += 2
+            for _ in range(num_ckv):
+                if p + 1 >= n_cs:
+                    break
+                cddo_offsets.append(vals_cs[p + 1])
+                p += 2
 
-    return sg_dir
+    n_de = len(cdde) // 4
+    n_do = len(cddo) // 4
+    vals_de = struct.unpack_from(f"<{n_de}I", cdde)
+    vals_do = struct.unpack_from(f"<{n_do}I", cddo)
 
+    p_de = 0
+    group_idx = 0
+    while p_de < n_de:
+        cnt = vals_de[p_de]
+        if cnt == 0 or cnt > 5000:
+            break
+        p_de += 1
 
-# ---------------------------------------------------------------------------
-# Step 3: map miid → subgraph via SGIT reverse index
-# ---------------------------------------------------------------------------
+        cddo_start = (cddo_offsets[group_idx] // 4) if group_idx < len(cddo_offsets) else None
 
-def _build_miid_to_sg(acdb: AcdbFile) -> Dict[int, int]:
-    """Return miid → sg_id using the SGIT subgraph table."""
-    result: Dict[int, int] = {}
-    for sg_id, sg in acdb.subgraphs.items():
-        for m in sg.modules:
-            result.setdefault(m.module_iid, sg_id)
+        for i in range(cnt):
+            if p_de + 1 >= n_de:
+                break
+            miid = vals_de[p_de]
+            pid  = vals_de[p_de + 1]
+            p_de += 2
+
+            if cddo_start is not None:
+                do_idx = cddo_start + i
+                if do_idx < n_do:
+                    pool_off = vals_do[do_idx]
+                    if param_filter is None or pid == param_filter:
+                        key: _ParamKey = (miid, pid, ())
+                        result.setdefault(key, pool_off)
+
+        group_idx += 1
+
     return result
 
 
 # ---------------------------------------------------------------------------
-# Step 4: locate POOL chunk in raw file bytes
+# Locate POOL chunk in raw file bytes
 # ---------------------------------------------------------------------------
 
 def _find_pool_offset_in_file(raw: bytes) -> Optional[int]:
@@ -193,30 +225,209 @@ def _find_pool_offset_in_file(raw: bytes) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
-# Public API
+# Human-readable param name
 # ---------------------------------------------------------------------------
+
+def _param_name(param_id: int) -> str:
+    try:
+        db = auto_find_db()
+        name = db.param_name(param_id)
+        return name if name else f"0x{param_id:08x}"
+    except Exception:
+        return f"0x{param_id:08x}"
+
+
+# ---------------------------------------------------------------------------
+# Public API: generic param sync
+# ---------------------------------------------------------------------------
+
+def sync_params_from(
+    input_path: str,
+    output_path: Optional[str],
+    source_path: str,
+    param_filter: Optional[int] = None,
+    dry_run: bool = False,
+    include_default: bool = True,
+    include_tag: bool = True,
+) -> None:
+    """
+    Copy parameter values from source_path into input_path and write to output_path.
+
+    For each (miid, param_id, ckv) that exists in both files with matching size,
+    the source bytes are written into the target's pool.
+
+    Parameters
+    ----------
+    param_filter  : if set, only sync this specific param_id (e.g. PARAM_ID_I2S_INTF_CFG)
+    include_tag   : sync tag calibration params (MTDE/MTDO)
+    include_default: sync default calibration params (CDDE/CDDO)
+    """
+    target_acdb = parse(input_path)
+    source_acdb = parse(source_path)
+
+    with open(input_path, "rb") as fh:
+        raw = bytearray(fh.read())
+
+    pool_data_off = _find_pool_offset_in_file(bytes(raw))
+    if pool_data_off is None:
+        raise ValueError(f"POOL chunk not found in {input_path}")
+
+    source_pool = source_acdb.chunks.get("POOL", b"")
+
+    # Build target lookup: key → target pool offset
+    target_tag_offs: Dict[_ParamKey, int] = {}
+    target_def_offs: Dict[_ParamKey, int] = {}
+    if include_tag:
+        target_tag_offs = _collect_tag_param_offsets(target_acdb.chunks, param_filter)
+    if include_default:
+        target_def_offs = _collect_default_param_offsets(target_acdb.chunks, param_filter)
+
+    # Build source lookup: key → source data
+    source_tag_offs: Dict[_ParamKey, int] = {}
+    source_def_offs: Dict[_ParamKey, int] = {}
+    if include_tag:
+        source_tag_offs = _collect_tag_param_offsets(source_acdb.chunks, param_filter)
+    if include_default:
+        source_def_offs = _collect_default_param_offsets(source_acdb.chunks, param_filter)
+
+    patched = 0
+    skipped_missing = 0
+    skipped_size = 0
+    skipped_same = 0
+
+    def _apply(target_offs: Dict[_ParamKey, int],
+               source_offs: Dict[_ParamKey, int],
+               cal_type: str) -> None:
+        nonlocal patched, skipped_missing, skipped_size, skipped_same
+
+        for key, src_pool_off in source_offs.items():
+            miid, pid, ckv = key
+
+            if key not in target_offs:
+                skipped_missing += 1
+                continue
+
+            tgt_pool_off = target_offs[key]
+
+            # Read source data
+            if src_pool_off + 4 > len(source_pool):
+                continue
+            src_sz = struct.unpack_from("<I", source_pool, src_pool_off)[0]
+            if src_pool_off + 4 + src_sz > len(source_pool):
+                continue
+            src_data = source_pool[src_pool_off + 4: src_pool_off + 4 + src_sz]
+
+            # Read target data at pool offset
+            abs_off = pool_data_off + tgt_pool_off
+            if abs_off + 4 > len(raw):
+                continue
+            tgt_sz = struct.unpack_from("<I", raw, abs_off)[0]
+            if tgt_sz != src_sz:
+                skipped_size += 1
+                continue
+
+            tgt_data = bytes(raw[abs_off + 4: abs_off + 4 + tgt_sz])
+            if tgt_data == src_data:
+                skipped_same += 1
+                continue
+
+            # Decode changed bytes for display
+            pname = _param_name(pid)
+            ckv_label = f"ckv:{ckv[0]}" if ckv else "default"
+            diff_count = sum(1 for a, b in zip(tgt_data, src_data) if a != b)
+            print(f"  [{cal_type}] miid=0x{miid:08x}  param={pname}  "
+                  f"tag=[{ckv_label}]  {src_sz}B  ({diff_count} byte(s) changed)")
+
+            if not dry_run:
+                raw[abs_off + 4: abs_off + 4 + tgt_sz] = src_data
+                patched += 1
+            else:
+                patched += 1   # count for dry-run summary too
+
+    _apply(target_tag_offs, source_tag_offs, "tag")
+    _apply(target_def_offs, source_def_offs, "default")
+
+    print()
+    print(f"Would patch : {patched}")
+    print(f"Skipped (not in target)      : {skipped_missing}")
+    print(f"Skipped (size mismatch/stub) : {skipped_size}")
+    print(f"Skipped (already identical)  : {skipped_same}")
+
+    if skipped_size > 0:
+        print(f"\n  ⚠  {skipped_size} param(s) skipped due to size mismatch.")
+        print(f"     These are likely stub graphs in the target that need to be")
+        print(f"     rebuilt from scratch in QACT using the source as reference.")
+
+    if dry_run:
+        print("\nDry run — no file written.")
+        return
+
+    if patched == 0:
+        print("\nNo changes needed — no file written.")
+        return
+
+    if output_path is None:
+        raise ValueError("output_path required when not in dry_run mode")
+
+    with open(output_path, "wb") as fh:
+        fh.write(raw)
+    print(f"\nPatched {patched} param(s) → {output_path}")
+
+
+# ---------------------------------------------------------------------------
+# Legacy: I2S interface field-value patcher (kept for backwards compatibility)
+# ---------------------------------------------------------------------------
+
+def decode_i2s_cfg(data: bytes) -> Tuple[int, int, int, int]:
+    lt, ii = struct.unpack_from("<II", data, 0)
+    sd, ws = struct.unpack_from("<HH", data, 8)
+    return lt, ii, sd, ws
+
+
+def encode_i2s_cfg(lpaif_type: int, intf_idx: int,
+                   sd_line_idx: int, ws_src: int) -> bytes:
+    return struct.pack("<IIHH", lpaif_type, intf_idx, sd_line_idx, ws_src)
+
+
+def _build_sg_direction(acdb: AcdbFile) -> Dict[int, str]:
+    sg_dir: Dict[int, str] = {}
+    for gkv in acdb.gkv_entries:
+        kv_set = set(gkv.kvs)
+        is_play = bool(kv_set & _PLAYBACK_KVS)
+        is_cap  = bool(kv_set & _CAPTURE_KVS)
+        if not is_play and not is_cap:
+            continue
+        for sg_id in gkv_subgraph_ids(gkv.pool_data):
+            prev = sg_dir.get(sg_id)
+            new  = "playback" if is_play else "capture"
+            if prev is None:
+                sg_dir[sg_id] = new
+            elif prev != new:
+                sg_dir[sg_id] = "both"
+    return sg_dir
+
+
+def _build_miid_to_sg(acdb: AcdbFile) -> Dict[int, int]:
+    result: Dict[int, int] = {}
+    for sg_id, sg in acdb.subgraphs.items():
+        for m in sg.modules:
+            result.setdefault(m.module_iid, sg_id)
+    return result
+
 
 def patch_i2s_params(
     input_path: str,
     output_path: Optional[str],
     lpaif_type: int,
     intf_idx: int,
-    sd_line_rx: int,   # sd_line for playback (I2S RX from codec → audio out)
-    sd_line_tx: int,   # sd_line for capture  (I2S TX to codec ← mic in)
+    sd_line_rx: int,
+    sd_line_tx: int,
     ws_src: int = 1,
     dry_run: bool = False,
 ) -> None:
     """
-    Patch PARAM_ID_I2S_INTF_CFG fields in `input_path` and write to `output_path`.
-
-    Parameters
-    ----------
-    lpaif_type  : new lpaif_type value  (0=LPAIF, 1=WSA, 2=VA, 3=RXTX, 4=AXI)
-    intf_idx    : new intf_idx value    (0=PRIMARY, 1=SECONDARY, 2=TERTIARY, ...)
-    sd_line_rx  : new sd_line for playback subgraphs (1=SD0, 2=SD1, ...)
-    sd_line_tx  : new sd_line for capture  subgraphs (1=SD0, 2=SD1, ...)
-    ws_src      : new ws_src (1=INTERNAL=SoC master, 0=EXTERNAL=codec master)
-    dry_run     : if True, print what would change but write nothing
+    Patch PARAM_ID_I2S_INTF_CFG fields using explicit values (no reference ACDB needed).
+    For sourcing values from a reference ACDB, use sync_params_from() instead.
     """
     acdb = parse(input_path)
 
@@ -227,18 +438,17 @@ def patch_i2s_params(
     if pool_data_off is None:
         raise ValueError(f"POOL chunk not found in {input_path}")
 
-    hits       = _collect_i2s_pool_offsets(acdb.chunks)
-    sg_dir     = _build_sg_direction(acdb)
+    hits = _collect_tag_param_offsets(acdb.chunks, PARAM_ID_I2S_INTF_CFG)
+    sg_dir = _build_sg_direction(acdb)
     miid_to_sg = _build_miid_to_sg(acdb)
 
     if not hits:
         print("No PARAM_ID_I2S_INTF_CFG entries found — nothing to patch.")
         return
 
-    # Deduplicate by pool_off; track which are shared across directions
-    # pool_off → set of directions that reference it
+    # Group by pool offset to deduplicate
     off_dirs: Dict[int, Set[str]] = {}
-    for pool_off, miid, _kvs in hits:
+    for (miid, _pid, _ckv), pool_off in hits.items():
         sg_id = miid_to_sg.get(miid)
         direction = sg_dir.get(sg_id, "unknown") if sg_id is not None else "unknown"
         off_dirs.setdefault(pool_off, set()).add(direction)
@@ -247,57 +457,45 @@ def patch_i2s_params(
           f"across {len(off_dirs)} unique pool offsets.")
     print()
 
+    pool = acdb.chunks.get("POOL", b"")
     patched_offsets: Set[int] = set()
 
     for pool_off in sorted(off_dirs):
         abs_off = pool_data_off + pool_off
         if abs_off + 4 > len(raw):
-            print(f"  [SKIP] pool@{pool_off:#010x} — out of bounds")
             continue
-
         psz = struct.unpack_from("<I", raw, abs_off)[0]
         if psz < 12 or abs_off + 4 + psz > len(raw):
-            print(f"  [SKIP] pool@{pool_off:#010x} — size {psz}B unexpected")
             continue
 
         param_start = abs_off + 4
         cur_lt, cur_ii, cur_sd, cur_ws = decode_i2s_cfg(raw[param_start:param_start+12])
 
         dirs = off_dirs[pool_off]
-        # "both" means a subgraph is used by playback AND capture GKVs
         is_play = bool(dirs & {"playback", "both"})
         is_cap  = bool(dirs & {"capture",  "both"})
         is_both = is_play and is_cap
 
-        # Decide sd_line for this entry
-        if is_both and sd_line_rx != sd_line_tx:
-            # Pool entry is shared between playback and capture subgraphs.
-            # We cannot set different sd_line values without duplicating the entry.
-            # Apply sd_line_rx (playback); capture sd_line must be verified on hardware
-            # or adjusted in QACT after export.
-            sd_to_write = sd_line_rx
-        elif is_cap and not is_play:
-            sd_to_write = sd_line_tx
-        else:
-            sd_to_write = sd_line_rx  # playback or unknown
+        sd_to_write = sd_line_rx if (is_play or is_both) else sd_line_tx
 
         new_data = encode_i2s_cfg(lpaif_type, intf_idx, sd_to_write, ws_src)
 
         changed_fields = []
-        if cur_lt != lpaif_type:  changed_fields.append(f"lpaif={cur_lt}→{lpaif_type}")
-        if cur_ii != intf_idx:    changed_fields.append(f"intf={cur_ii}→{intf_idx}")
-        if cur_sd != sd_to_write: changed_fields.append(f"sd={cur_sd}→{sd_to_write}")
-        if cur_ws != ws_src:      changed_fields.append(f"ws={cur_ws}→{ws_src}")
+        if cur_lt != lpaif_type:    changed_fields.append(f"lpaif={cur_lt}→{lpaif_type}")
+        if cur_ii != intf_idx:      changed_fields.append(f"intf={cur_ii}→{intf_idx}")
+        if cur_sd != sd_to_write:   changed_fields.append(f"sd={cur_sd}→{sd_to_write}")
+        if cur_ws != ws_src:        changed_fields.append(f"ws={cur_ws}→{ws_src}")
 
         dir_label = "+".join(sorted(dirs))
         if changed_fields:
             print(f"  [PATCH {dir_label}] pool@{pool_off:#010x}: {', '.join(changed_fields)}")
         else:
-            print(f"  [NO CHANGE {dir_label}] pool@{pool_off:#010x}: already correct")
             continue
 
         if not dry_run:
             raw[param_start:param_start+12] = new_data
+            patched_offsets.add(pool_off)
+        else:
             patched_offsets.add(pool_off)
 
     if dry_run:
@@ -313,5 +511,4 @@ def patch_i2s_params(
 
     with open(output_path, "wb") as fh:
         fh.write(raw)
-
     print(f"\nPatched {len(patched_offsets)} pool offset(s) → {output_path}")

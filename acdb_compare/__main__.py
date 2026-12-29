@@ -32,7 +32,7 @@ from .comparator import compare
 from .reporter import print_report
 from .kvh2xml_defs import USECASE_TO_KV, DEVICE_TO_KV, kv_name, gkv_signature, device_kv
 from .spf_api import build_kb, _kb_path
-from .acdb_patcher import patch_i2s_params
+from .acdb_patcher import patch_i2s_params, sync_params_from
 
 
 def _dump_gkvs(path: str) -> None:
@@ -99,6 +99,14 @@ def main(argv=None) -> int:
                    metavar="PATH",
                    help="Path to audioreach-graphservices repo (used with --build-kb)")
 
+    # --- sync-params-from mode ---
+    p.add_argument("--sync-params-from", metavar="REF.acdb", default=None,
+                   help="Copy every param from REF that exists in ACDB_A with the same size. "
+                        "ACDB_A is the target, ACDB_B is the output. "
+                        "Use --param to filter to one specific param_id.")
+    p.add_argument("--param", type=lambda x: int(x, 0), default=None, metavar="PARAM_ID",
+                   help="With --sync-params-from: only sync this param_id (hex or decimal)")
+
     # --- patch-i2s mode ---
     p.add_argument("--patch-i2s", action="store_true",
                    help="Patch PARAM_ID_I2S_INTF_CFG fields in ACDB_A and write to ACDB_B")
@@ -145,6 +153,19 @@ def main(argv=None) -> int:
 
     if args.dump_gkvs:
         _dump_gkvs(args.acdb_a)
+        return 0
+
+    if args.sync_params_from:
+        if not args.dry_run and not args.acdb_b:
+            print("Error: ACDB_B required as output path (or use --dry-run)", file=sys.stderr)
+            return 1
+        sync_params_from(
+            input_path  = args.acdb_a,
+            output_path = args.acdb_b if not args.dry_run else None,
+            source_path = args.sync_params_from,
+            param_filter= args.param,
+            dry_run     = args.dry_run,
+        )
         return 0
 
     if args.patch_i2s:
