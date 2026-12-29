@@ -19,15 +19,20 @@ values decoded automatically from SPF API headers.
 7. [Identifying Your Use Case](#7-identifying-your-use-case)
 8. [Examples](#8-examples)
 9. [Reading the Output](#9-reading-the-output)
-10. [Extending the Param Knowledge Base](#10-extending-the-param-knowledge-base)
-11. [Running the Tests](#11-running-the-tests)
-12. [Project Layout](#12-project-layout)
-13. [How It Works — Technical Reference](#13-how-it-works--technical-reference)
-14. [Troubleshooting](#14-troubleshooting)
+10. [Patching a New Platform ACDB](#10-patching-a-new-platform-acdb)
+11. [Extending the Param Knowledge Base](#11-extending-the-param-knowledge-base)
+12. [Running the Tests](#12-running-the-tests)
+13. [Project Layout](#13-project-layout)
+14. [How It Works — Technical Reference](#14-how-it-works--technical-reference)
+15. [Troubleshooting](#15-troubleshooting)
 
 ---
 
 ## 1. What it does
+
+This repo provides two distinct capabilities:
+
+**Compare** — when something is broken on a platform that already has an ACDB:
 
 When PCM LL playback works on one platform but not another, the calibration in their
 ACDB files may differ. This tool finds exactly what differs — not just "these two
@@ -42,6 +47,23 @@ files are different" but:
 
 It compares all device variants for a stream in one shot (speaker, headphones, BT,
 DP, …) and can be narrowed to a specific device with `--device`.
+
+**Patch** — when creating a new platform ACDB from a reference:
+
+When porting audio support to a new platform, you need to start from a reference
+ACDB and change the hardware interface parameters (I2S interface index, SD line,
+LPAIF type) to match the new platform's wiring. The patcher does this in-place:
+
+- `--sync-params-from REF.acdb` — copy every param from REF that exists in TARGET
+  with the same size. Use `--param 0xXXXX` to filter to one specific param_id.
+- `--patch-i2s` — legacy convenience: patch `PARAM_ID_I2S_INTF_CFG` using
+  explicit field values (`--lpaif-type`, `--intf-idx`, `--sd-line-rx`, `--sd-line-tx`)
+  without needing a reference file.
+- `--dry-run` — preview what would change before writing.
+
+Both commands patch POOL bytes in-place. File size stays identical because only
+existing same-size params are modified. Stub graphs (e.g. a 44B placeholder for
+a full 60kB DMIC graph) are reported as size-mismatch and require QACT.
 
 ---
 
@@ -499,7 +521,77 @@ run `--build-kb` to get the name — see [Section 9](#9-extending-the-param-know
 
 ---
 
-## 10. Extending the Param Knowledge Base
+## 10. Patching a New Platform ACDB
+
+Use the patcher when you have an existing reference ACDB (e.g. from the nearest
+same-SoC platform) and need to create a new platform's ACDB by changing its
+hardware interface parameters.
+
+### Generic param sync from a reference
+
+```bash
+# Preview what would change (dry run)
+python3 -m acdb_compare  TARGET.acdb  --sync-params-from  REF.acdb  --dry-run
+
+# Apply — copy all matching same-size params from REF into TARGET
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
+
+# Apply — sync only the I2S interface param
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb \
+    --param 0x08001019
+```
+
+**What it does:** For every `(miid, param_id, ckv)` that exists in both REF and
+TARGET with the same byte size, the REF bytes are written into TARGET's POOL.
+The file size stays identical — only POOL data bytes change, no index chunk is
+touched.
+
+**What it skips** (reported as "size mismatch/stub"):
+Params where the byte size differs between REF and TARGET. The most common case
+is a stub graph (e.g. 44B `DIGITAL_MIC PCM_RECORD` placeholder) in TARGET vs a
+full 60kB graph in REF. These require QACT to rebuild the graph from scratch.
+
+### I2S interface params — explicit values (no reference needed)
+
+```bash
+# Change all PARAM_ID_I2S_INTF_CFG entries to TERTIARY interface, SD0/SD1
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+
+# Dry run first
+python3 -m acdb_compare  TARGET.acdb  --patch-i2s --dry-run \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+```
+
+**Field values:**
+
+| Flag | 0 | 1 | 2 | 3 | 4 |
+|------|---|---|---|---|---|
+| `--lpaif-type` | LPAIF | LPAIF_WSA | LPAIF_VA | LPAIF_RXTX | LPAIF_AXI |
+| `--intf-idx` | PRIMARY | SECONDARY | TERTIARY | QUATERNARY | — |
+| `--sd-line-rx/tx` | — | SD0 | SD1 | SD2 | SD3 |
+| `--ws-src` | EXTERNAL (codec master) | INTERNAL (SoC master) | — | — | — |
+
+`--sd-line-rx` is applied to playback subgraphs; `--sd-line-tx` to capture.
+If a pool entry is shared between playback and capture (the common case), `--sd-line-rx`
+is applied to both. Use QACT to adjust the capture sd_line if hardware requires
+a different value.
+
+### Verify after patching
+
+After patching, verify with the compare command. Only the changed params should
+differ:
+
+```bash
+python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
+    --device DEVICERX_DEFAULT 2>&1 | grep -E 'SUMMARY|VERDICT|I2S_INTF|intf_idx|sd_line'
+```
+
+Expected: only `PARAM_ID_I2S_INTF_CFG` fields differ; all other params identical.
+
+---
+
+## 11. Extending the Param Knowledge Base
 
 The bundled `param_kb.json` contains 371 param definitions parsed from the public
 [audioreach-graphservices](https://github.com/AudioReach/audioreach-graphservices)
@@ -549,7 +641,7 @@ EOF
 
 ---
 
-## 11. Running the Tests
+## 12. Running the Tests
 
 The `TEST/` directory contains three real ACDB pairs with known bugs, and a
 `run_tests.sh` script that validates the tool finds each one:
@@ -583,7 +675,7 @@ bash TEST/run_tests.sh
 
 ---
 
-## 12. Project Layout
+## 13. Project Layout
 
 ```
 graph-comp/
@@ -616,7 +708,7 @@ graph-comp/
 
 ---
 
-## 13. How It Works — Technical Reference
+## 14. How It Works — Technical Reference
 
 ### ACDB binary format
 
@@ -674,7 +766,7 @@ calibration entries.
 
 ---
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|

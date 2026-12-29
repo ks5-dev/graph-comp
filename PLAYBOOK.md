@@ -196,7 +196,58 @@ After QACT edits, verify with:
 
 ---
 
-## Scenario 6 — "New platform ACDB — does it match the reference?"
+## Scenario 6 — "Port I2S interface params from one ACDB to another"
+
+**Via skill:**
+```
+/acdb-port  New platform: draco-monaco (SoC: qcs8300, codec: max98091)
+            m4: TERTIARY_MI2S_RX — LPAIF TERTIARY SD0 / TERTIARY_MI2S_TX — LPAIF TERTIARY SD1
+            Available ACDBs: audioreach-conf/qcom/qli/
+```
+
+**Via CLI — sync all matching params from a reference:**
+```bash
+# Dry run first — see what would change
+python3 -m acdb_compare  TARGET.acdb  --sync-params-from  REF.acdb  --dry-run
+
+# Apply
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
+
+# Filter to only the I2S interface param (0x08001019 = PARAM_ID_I2S_INTF_CFG)
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb \
+    --param 0x08001019
+```
+
+**Via CLI — patch I2S interface with explicit values (no reference file needed):**
+```bash
+# TERTIARY MI2S, SD0 for playback, SD1 for capture, SoC is master
+python3 -m acdb_compare  REF.acdb  OUT.acdb  --patch-i2s \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2  --ws-src 1
+```
+
+**When to use which:**
+
+| Scenario | Command |
+|----------|---------|
+| New platform, same-SoC reference — sync codec cal + hardware params together | `--sync-params-from REF.acdb` |
+| Only the I2S interface changed, source values known from m4 | `--patch-i2s --intf-idx N ...` |
+| Check exactly which params would change before applying | Either + `--dry-run` |
+
+**What the patcher cannot do:**
+Stub graphs (pool size ≪ reference, e.g. 44B vs 60kB) cannot be synced
+in-place — the pool entry is too small to hold the full graph. These are
+flagged as "size mismatch/stub" and require QACT to rebuild.
+
+**After patching — verify:**
+```bash
+python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
+    --device DEVICERX_DEFAULT | grep -E 'SUMMARY|VERDICT|I2S_INTF'
+# Expected: only PARAM_ID_I2S_INTF_CFG fields differ; all codec cal identical
+```
+
+---
+
+## Scenario 7 — "Param shows as 0x08001022 — I want its name"
 
 **Via skill:**
 ```
@@ -217,7 +268,7 @@ python3 -m acdb_compare  $NEW  $REFERENCE  --usecase VOICE_CALL_RX
 
 ---
 
-## Scenario 6 — "Param shows as 0x08001022 — I want its name"
+## Scenario 8 — "Param shows as 0x08001022 — I want its name"
 
 **Via skill:**
 ```
