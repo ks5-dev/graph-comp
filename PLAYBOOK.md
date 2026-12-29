@@ -197,102 +197,24 @@ for acdb in audioreach-conf/qcom/qli/*/acdbdata/acdb_cal.acdb; do
 done
 
 # Step 3: compare target vs codec-matching reference per GKV
-python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK  --device HEADPHONES
-python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_RECORD        --device HANDSETMIC
-python3 -m acdb_compare  TARGET.acdb  REF.acdb  --usecase PCM_RECORD        --device DIGITAL_MIC
+python3 -m acdb_compare  TARGET.acdb  CODEC_REF.acdb  --usecase PCM_LL_PLAYBACK  --device HEADPHONES
+python3 -m acdb_compare  TARGET.acdb  CODEC_REF.acdb  --usecase PCM_RECORD        --device HANDSETMIC
+python3 -m acdb_compare  TARGET.acdb  CODEC_REF.acdb  --usecase PCM_RECORD        --device DIGITAL_MIC
 
-# Step 4a: if only I2S interface params differ — patch directly from m4 values
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+# Step 4: for each diff → QACT
+# - PARAM_ID_I2S_INTF_CFG differs: set intf_idx/sd_line from m4 DEVICE_SG_ADD values
+# - Codec cal params differ: copy those params from CODEC_REF in QACT
+# - GKV missing or stub: add/rebuild in QACT using CODEC_REF
 
-# Step 4b: if codec calibration params differ — sync from reference
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
-
-# Step 5: verify — only I2S params should differ between OUT and REF
-python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
+# Step 5: verify after QACT export
+python3 -m acdb_compare  UPDATED.acdb  CODEC_REF.acdb  --usecase PCM_LL_PLAYBACK \
     | grep -E 'SUMMARY|VERDICT|I2S_INTF'
-```
-
-**What `--sync-params-from` does**: copies every `(miid, param_id, ckv)` from REF
-that exists in TARGET with the same byte size — across all GKVs globally, no use case
-filter. It syncs codec calibration, DSP params, everything. Params where sizes differ
-(stub graphs) are reported as "size mismatch" and require QACT.
-
-**What it cannot do**: add missing GKVs or replace stub graphs. Those need QACT.
-
----
-
-## Scenario 6 — "Port I2S interface params from one ACDB to another"
-
-**Via skill:**
-```
-/acdb-port  New platform: draco-monaco (SoC: qcs8300, codec: max98091)
-            m4: TERTIARY_MI2S_RX — LPAIF TERTIARY SD0 / TERTIARY_MI2S_TX — LPAIF TERTIARY SD1
-            Available ACDBs: audioreach-conf/qcom/qli/
-```
-
-**Via CLI — `--patch-i2s` for hardware interface (values from m4, never from a reference):**
-```bash
-# Values come from m4 DEVICE_SG_ADD: TERTIARY, SD0 playback, SD1 capture, SoC master
-python3 -m acdb_compare  TARGET.acdb  --patch-i2s --dry-run \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
-```
-
-**Via CLI — `--sync-params-from` for codec calibration (after per-GKV comparison shows diffs):**
-```bash
-# Copy codec calibration params from the codec-matching reference
-python3 -m acdb_compare  TARGET.acdb  --sync-params-from  CODEC_REF.acdb  --dry-run
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  CODEC_REF.acdb
-```
-
-**When to use which:**
-
-| Scenario | Command |
-|----------|---------|
-| I2S interface params differ from m4 spec | `--patch-i2s` with values from m4 `DEVICE_SG_ADD` |
-| Codec calibration params differ from codec-matching reference | `--sync-params-from CODEC_REF.acdb` |
-| Check what would change before applying | Either + `--dry-run` |
-
-**Never use `--sync-params-from` for I2S params** — they are platform-specific wiring
-values that come from the m4, not from any other platform's ACDB.
-
-**What the patcher cannot do:**
-Stub graphs (44B placeholder vs 60kB full graph) cannot be synced in-place — flagged
-as "size mismatch/stub". Use QACT to copy the full GKV from the reference.
-
-**After patching — verify:**
-```bash
-python3 -m acdb_compare  OUT.acdb  CODEC_REF.acdb  --usecase PCM_LL_PLAYBACK \
-    --device HEADPHONES | grep -E 'SUMMARY|VERDICT|I2S_INTF'
 # Expected: only PARAM_ID_I2S_INTF_CFG fields differ; all codec cal identical
 ```
 
 ---
 
-## Scenario 7 — "Param shows as 0x08001022 — I want its name"
-
-**Via skill:**
-```
-/acdb-compare  New platform ACDB is at new_platform/acdb_cal.acdb.
-               Reference is qcs9100/acdb_cal.acdb.
-               Check PCM LL playback, PCM record, and voice call.
-```
-
-**Via CLI:**
-```bash
-REFERENCE=audioreach-conf/qcom/qli/qcs9100/acdbdata/acdb_cal.acdb
-NEW=path/to/new_platform/acdb_cal.acdb
-
-python3 -m acdb_compare  $NEW  $REFERENCE  --usecase PCM_LL_PLAYBACK
-python3 -m acdb_compare  $NEW  $REFERENCE  --usecase PCM_RECORD
-python3 -m acdb_compare  $NEW  $REFERENCE  --usecase VOICE_CALL_RX
-```
-
----
-
-## Scenario 8 — "Param shows as 0x08001022 — I want its name"
+## Scenario 6 — "Param shows as 0x08001022 — I want its name"
 
 **Via skill:**
 ```

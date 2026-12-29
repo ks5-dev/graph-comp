@@ -523,97 +523,59 @@ run `--build-kb` to get the name — see [Section 9](#9-extending-the-param-know
 
 ---
 
-## 10. Patching a New Platform ACDB
+## 10. Porting to a New Platform
 
-### The correct porting model
+The workflow for creating a new platform's ACDB uses `--dump-gkvs` and
+`--usecase --device` for discovery and verification. QACT handles all actual
+ACDB modifications. Use `/acdb-port` in Claude Code to drive this automatically.
 
-Porting an ACDB to a new platform has two layers:
+### The two-layer model
 
-**Layer A — SoC base**: Start from the existing ACDB of the same SoC family.
-It has the right DSP graph structure for that hardware.
+**Layer A — SoC base**: Start from the ACDB of the nearest existing platform on the
+same SoC family.
 
-**Layer B — Codec GKV sync**: The new platform may use a different codec than the base.
-Find another platform that uses the same codec. Read its PAL configs (resourcemanager.xml,
-usecaseKvManager.xml) to identify which GKVs are active for each use case. Compare those
-GKVs against the target ACDB and sync the differences.
+**Layer B — Codec GKV sync**: Read the new platform's PAL configs
+(resourcemanager.xml, usecaseKvManager.xml) to identify active GKVs. Find another
+platform with the same codec. Compare per-GKV. Take the differences to QACT.
 
-The PAL configs are the authoritative source for which GKVs are active — never guess.
-Map `snd_device_name` from resourcemanager.xml to the ACDB `--device` flag, and read
-usecaseKvManager.xml for stream type mappings.
-
-Use `--dump-gkvs` and `--usecase --device` to compare GKVs. The patcher commands
-(`--sync-params-from` and `--patch-i2s`) handle same-size param differences. QACT
-handles missing GKVs and stub → full graph replacements.
-
----
-
-The two patcher commands serve different purposes — one for hardware wiring,
-one for codec calibration. Use the right one for the right job.
-
-### `--patch-i2s` — hardware interface params (values come from m4, not from a reference)
-
-`PARAM_ID_I2S_INTF_CFG` fields (`lpaif_type`, `intf_idx`, `sd_line_idx`, `ws_src`)
-are platform-specific hardware wiring. Their correct values come from the m4
-`DEVICE_SG_ADD` params, **not** from another platform's ACDB. Use `--patch-i2s`
-with explicit values:
+### Discovery
 
 ```bash
-# Dry run — see what would change
-python3 -m acdb_compare  TARGET.acdb  --patch-i2s --dry-run \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+# Confirm GKVs exist in the target
+python3 -m acdb_compare  TARGET.acdb  --dump-gkvs
 
-# Apply
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+# Find a codec-matching reference — look for non-stub pool sizes (> 1kB)
+for acdb in audioreach-conf/qcom/qli/*/acdbdata/acdb_cal.acdb; do
+    echo "$(dirname $acdb | xargs dirname | xargs basename)"
+    python3 -m acdb_compare $acdb --dump-gkvs 2>&1 | \
+        grep -E 'PCM_LL.*HEADPHONE|PCM_RECORD.*HANDSET|pool:' | head -4
+done
 ```
 
-**Field values — read from m4 `DEVICE_SG_ADD`:**
-
-| Flag | 0 | 1 | 2 | 3 | 4 |
-|------|---|---|---|---|---|
-| `--lpaif-type` | LPAIF | LPAIF_WSA | LPAIF_VA | LPAIF_RXTX | LPAIF_AXI |
-| `--intf-idx` | PRIMARY | SECONDARY | TERTIARY | QUATERNARY | — |
-| `--sd-line-rx` (playback) | — | SD0 | SD1 | SD2 | SD3 |
-| `--sd-line-tx` (capture) | — | SD0 | SD1 | SD2 | SD3 |
-| `--ws-src` | EXTERNAL (codec master) | INTERNAL (SoC master) | — | — | — |
-
-### `--sync-params-from` — codec calibration params (values come from a codec-matching reference)
-
-After the per-GKV comparison (using `--usecase --device`) shows that codec
-calibration params differ between the target and a known-working codec reference,
-use `--sync-params-from` to copy them:
+### Per-GKV comparison
 
 ```bash
-# Dry run — preview all param changes
-python3 -m acdb_compare  TARGET.acdb  --sync-params-from  CODEC_REF.acdb  --dry-run
+python3 -m acdb_compare  TARGET.acdb  CODEC_REF.acdb \
+    --usecase PCM_LL_PLAYBACK  --device HEADPHONES
 
-# Apply — copy all matching same-size params globally
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  CODEC_REF.acdb
+python3 -m acdb_compare  TARGET.acdb  CODEC_REF.acdb \
+    --usecase PCM_RECORD  --device HANDSETMIC
 ```
 
-**What it does**: for every `(miid, param_id, ckv)` that exists in both CODEC_REF
-and TARGET with the same byte size, the CODEC_REF bytes are written into TARGET's
-POOL — globally across all GKVs, no use-case filter.
+Each result tells you exactly what to change in QACT:
+- `PARAM_ID_I2S_INTF_CFG` differences → set from m4 `DEVICE_SG_ADD` values
+- Codec calibration differences → copy from the codec reference in QACT
+- GKV missing or stub → add/rebuild in QACT using the codec reference
 
-**What it skips** (reported as "size mismatch/stub"): params where the size differs
-(e.g. a 44B stub graph vs a 60kB full graph). Those require QACT.
-
-**Do NOT use `--sync-params-from` for I2S interface params.** Those are
-hardware-wiring specific to the new platform and must come from the m4, not from
-any reference ACDB. Use `--patch-i2s` for those.
-
-### Verify after patching
+### Verification after QACT
 
 ```bash
-python3 -m acdb_compare  OUT.acdb  CODEC_REF.acdb \
-    --usecase PCM_LL_PLAYBACK  --device HEADPHONES \
-    | grep -E 'SUMMARY|VERDICT|I2S_INTF'
+python3 -m acdb_compare  UPDATED.acdb  CODEC_REF.acdb \
+    --usecase PCM_LL_PLAYBACK  --device HEADPHONES
 ```
 
-Expected: only `PARAM_ID_I2S_INTF_CFG` fields differ (hardware wiring);
-all codec calibration params identical to the reference.
-
----
+Expected: only `PARAM_ID_I2S_INTF_CFG` fields differ (platform-specific hardware
+wiring); all codec calibration params identical to the reference.
 
 ## 11. Extending the Param Knowledge Base
 
