@@ -44,21 +44,21 @@ If any are missing, ask before proceeding.
 
 ---
 
-## Step 2 — Derive active GKVs from PAL configs
+## Step 2 — Establish the active GKV list
 
-The PAL configs are the authoritative source for which GKVs are active.
+There are two cases depending on whether the new platform's PAL configs exist yet.
 
-### Read resourcemanager.xml
+### Case A — PAL configs already exist (platform variant of an existing one)
 
-For each `<out-device>` and `<in-device>`:
-- Extract `<snd_device_name>` → maps to the ACDB `--device` flag
-- Extract `<id>` (PAL device ID) → confirms which physical device is active
+Read the new platform's `resourcemanager.xml` to see which PAL device IDs are
+active and what `back_end_name` each uses. The `snd_device_name` tells you which
+ACDB `--device` flag to use.
 
 ```bash
-grep 'snd_device_name\|<id>PAL_DEVICE' <resourcemanager.xml>
+grep 'snd_device_name\|<id>PAL_DEVICE\|back_end_name' <resourcemanager.xml>
 ```
 
-**snd_device_name → `--device` mapping:**
+Standard mappings:
 
 | snd_device_name | `--device` flag |
 |---|---|
@@ -66,11 +66,51 @@ grep 'snd_device_name\|<id>PAL_DEVICE' <resourcemanager.xml>
 | `headphones`, `headphone-out` | `HEADPHONES` |
 | `handset-mic` | `HANDSETMIC` |
 | `headset-mic`, `headphone-mic` | `ANALOG_MIC` |
-| `speaker-mic` (DMIC/VA) | `DIGITAL_MIC` |
 
-### Read usecaseKvManager.xml (if present)
+---
 
-Standard stream type mappings:
+### Case B — PAL configs don't exist yet (new platform being ported)
+
+**The GKV is a design choice, not a fixed constraint.** You write the RM XML —
+you decide which PAL device ID takes each `back_end_name`. That choice determines
+which ACDB GKV gets loaded.
+
+The correct workflow is **backwards from the ACDB**:
+
+1. From the m4 `DEVICE_SG_ADD`, identify what backends the new platform needs
+   (e.g., `MI2S-LPAIF-TX-TERTIARY`, `CODEC_DMA-LPAIF_VA-TX-0`).
+
+2. Scan existing ACDBs to find which GKVs are **non-stub AND use that backend**
+   in an existing platform's RM XML:
+
+```bash
+# Find platforms using a specific backend
+grep -rl 'CODEC_DMA-LPAIF_VA-TX-0' audioreach-pal/configs/ | grep resourcemanager
+
+# For each platform found, check which PAL device uses that backend
+grep -B1 -A3 'CODEC_DMA-LPAIF_VA-TX-0' <resourcemanager.xml> | grep 'PAL_DEVICE_IN\|snd_device'
+
+# Check pool size in that platform's ACDB (> 1kB = real graph, 44B = stub)
+python3 -m acdb_compare  <THAT_PLATFORM.acdb>  --dump-gkvs 2>&1 | \
+    grep -E 'PCM_RECORD.*HANDSET|PCM_RECORD.*DIGITAL|pool:'
+```
+
+3. Find the ACDB device KV that the reference platform's device maps to:
+```bash
+grep -A5 '<id>PAL_DEVICE_IN_HANDSET_MIC</id>' <usecaseKvManager.xml> | grep 'graph_kv'
+```
+
+4. **Design your RM XML** to assign that same PAL device ID (and thus the same
+   KV) to your new platform's backend:
+   - If reference uses `PAL_DEVICE_IN_HANDSET_MIC → CODEC_DMA-LPAIF_VA-TX-0`
+     → use the same in your RM XML → loads `HANDSETMIC` GKV → reference ACDB works
+
+**Key insight**: if a reference platform uses `PAL_DEVICE_IN_HANDSET_MIC` for the
+same backend as your new platform, write your RM XML to do the same — the ACDB
+GKV (`PCM_RECORD + HANDSETMIC`) already has the right DSP graph in that reference.
+You are not forced to match any particular GKV key; you choose by writing the RM XML.
+
+### Standard stream type mappings (both cases)
 
 | PAL stream | `--usecase` flag |
 |---|---|
@@ -82,8 +122,8 @@ Standard stream type mappings:
 
 ### Build the active GKV list
 
-Produce a table of `(--usecase, --device)` pairs that are active on this platform.
-Confirm each GKV exists in the target ACDB:
+Once you have established the `(PAL device → KV → --device flag)` mapping,
+confirm each GKV exists in the target ACDB:
 
 ```bash
 python3 -m acdb_compare  <TARGET.acdb>  --dump-gkvs 2>&1 | \
