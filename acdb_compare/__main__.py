@@ -32,7 +32,7 @@ from .comparator import compare
 from .reporter import print_report
 from .kvh2xml_defs import USECASE_TO_KV, DEVICE_TO_KV, kv_name, gkv_signature, device_kv
 from .spf_api import build_kb, _kb_path
-from .acdb_patcher import patch_i2s_params, sync_params_from
+from .acdb_patcher import patch_i2s_params, sync_params_from, sync_gkv_from
 
 
 def _dump_gkvs(path: str) -> None:
@@ -99,6 +99,12 @@ def main(argv=None) -> int:
                    metavar="PATH",
                    help="Path to audioreach-graphservices repo (used with --build-kb)")
 
+    # --- sync-gkv-from mode ---
+    p.add_argument("--sync-gkv-from", metavar="REF.acdb", default=None,
+                   help="Copy calibration for one specific GKV from REF into ACDB_A. "
+                        "Only works when source and target have the same graph structure. "
+                        "Requires --usecase and optionally --device to identify the GKV.")
+
     # --- sync-params-from mode ---
     p.add_argument("--sync-params-from", metavar="REF.acdb", default=None,
                    help="Copy every param from REF that exists in ACDB_A with the same size. "
@@ -153,6 +159,20 @@ def main(argv=None) -> int:
 
     if args.dump_gkvs:
         _dump_gkvs(args.acdb_a)
+        return 0
+
+    if args.sync_gkv_from:
+        if not args.dry_run and not args.acdb_b:
+            print("Error: ACDB_B required as output path (or use --dry-run)", file=sys.stderr)
+            return 1
+        sync_gkv_from(
+            input_path  = args.acdb_a,
+            output_path = args.acdb_b if not args.dry_run else None,
+            source_path = args.sync_gkv_from,
+            usecase     = args.usecase,
+            device      = args.device,
+            dry_run     = args.dry_run,
+        )
         return 0
 
     if args.sync_params_from:

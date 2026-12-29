@@ -5,26 +5,30 @@ Patches ACDB calibration parameters by copying values from a reference ACDB
 into a target ACDB in-place.  Because only fixed-size params are patched, no
 index chunks (MTDO, MTDE, MTLU, GKVL) need to change — file size stays identical.
 
-Two modes
----------
+Three modes
+-----------
 --sync-params-from REF.acdb [--param PARAM_ID]
     Copy every tag and default calibration param from REF that exists in TARGET
-    with the same size.  Optional --param filters to one specific param_id.
-    Use this to port hardware interface params (I2S, codec) from a reference
-    platform to a new platform.
+    with the same size, globally across all GKVs.
 
---patch-i2s (legacy convenience wrapper around --sync-params-from)
-    Patches PARAM_ID_I2S_INTF_CFG using explicit field values on the command
-    line instead of sourcing from a reference file.  Kept for backwards
-    compatibility.
+--sync-gkv-from REF.acdb --usecase X --device Y
+    Copy calibration only for the specific GKV matching (usecase, device) in REF.
+    Restricts the sync to module IIDs that belong to that GKV's subgraphs.
+    Only works when source and target GKVs have the SAME graph structure (same
+    subgraph IDs, same module layout). If structures differ, QACT is needed.
+
+--patch-i2s
+    Patches PARAM_ID_I2S_INTF_CFG using explicit field values from the m4
+    DEVICE_SG_ADD params (--lpaif-type, --intf-idx, --sd-line-rx, --sd-line-tx).
+    Applied globally to all I2S GKVs in one pass.
 
 What can and cannot be patched in-place
 ----------------------------------------
-CAN:   Any param that already exists in TARGET with the same byte size as in REF.
-       The pool bytes are overwritten; all index offsets stay valid.
-CANNOT: Params that are stubs (e.g. 44-byte DIGITAL_MIC graph vs 60 kB full graph).
-       Stub → full graph requires adding entirely new POOL data and updating
-       CDDE/CDDO/MTDE/MTDO indexes.  Use QACT for those.
+CAN:   Any param that already exists in TARGET with the same byte size as in REF,
+       AND the source and target GKVs have matching graph structure.
+CANNOT: GKVs with different subgraph IDs or different module lists between source
+       and target.  These require QACT (different hardware endpoint modules, e.g.
+       I2S vs CodecDMA, have completely different graph structures).
 
 Usage:
     python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
@@ -249,6 +253,7 @@ def sync_params_from(
     dry_run: bool = False,
     include_default: bool = True,
     include_tag: bool = True,
+    _miid_filter: Optional[Set[int]] = None,
 ) -> None:
     """
     Copy parameter values from source_path into input_path and write to output_path.
@@ -302,6 +307,9 @@ def sync_params_from(
 
         for key, src_pool_off in source_offs.items():
             miid, pid, ckv = key
+
+            if _miid_filter is not None and miid not in _miid_filter:
+                continue
 
             if key not in target_offs:
                 skipped_missing += 1
@@ -372,6 +380,78 @@ def sync_params_from(
     with open(output_path, "wb") as fh:
         fh.write(raw)
     print(f"\nPatched {patched} param(s) → {output_path}")
+
+
+# ---------------------------------------------------------------------------
+# GKV-scoped sync: copy calibration for one specific GKV from a reference
+# ---------------------------------------------------------------------------
+
+def sync_gkv_from(
+    input_path: str,
+    output_path: Optional[str],
+    source_path: str,
+    usecase: str,
+    device: Optional[str] = None,
+    dry_run: bool = False,
+) -> None:
+    """
+    Copy calibration for a specific GKV from source into target.
+
+    Finds the GKV matching (usecase, device) in source, extracts the module IIDs
+    for its subgraphs, and copies calibration only for those modules — leaving
+    all other GKVs (and their codec calibration) untouched.
+
+    IMPORTANT: Only works when source and target GKVs have the SAME graph structure
+    (same subgraph IDs, same module layout). If the comparison shows "Subgraphs only
+    in A/B" or "Modules only in A/B", the structures differ — QACT is required.
+
+    Use /acdb-compare first to confirm structures match before using this command.
+    """
+    from .kvh2xml_defs import usecase_kv, device_kv
+
+    source_acdb = parse(source_path)
+
+    ukv = usecase_kv(usecase)
+    dkv = device_kv(device) if device else None
+
+    source_gkvs = [e for e in source_acdb.gkv_entries if ukv in e.kvs]
+    if dkv:
+        source_gkvs = [e for e in source_gkvs if dkv in e.kvs]
+
+    if not source_gkvs:
+        label = usecase + (f" + {device}" if device else "")
+        print(f"GKV not found in source: {label}")
+        return
+
+    # Collect subgraph IDs and module IIDs for the GKV
+    source_sg_ids: Set[int] = set()
+    for gkv in source_gkvs:
+        source_sg_ids |= gkv_subgraph_ids(gkv.pool_data)
+
+    source_miids: Set[int] = set()
+    for sg_id in source_sg_ids:
+        sg = source_acdb.subgraphs.get(sg_id)
+        if sg:
+            for m in sg.modules:
+                source_miids.add(m.module_iid)
+
+    label = usecase + (f" + {device}" if device else "")
+    print(f"GKV: {label}")
+    print(f"  Subgraphs in source: {len(source_sg_ids)}, unique module IIDs: {len(source_miids)}")
+    if not source_miids:
+        print("  No modules found — cannot sync.")
+        return
+    print()
+
+    # Delegate to sync_params_from with miid filter
+    sync_params_from(
+        input_path=input_path,
+        output_path=output_path,
+        source_path=source_path,
+        param_filter=None,
+        dry_run=dry_run,
+        _miid_filter=source_miids,
+    )
 
 
 # ---------------------------------------------------------------------------
