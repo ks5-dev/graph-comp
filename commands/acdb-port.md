@@ -67,6 +67,12 @@ Standard mappings:
 | `handset-mic` | `HANDSETMIC` |
 | `headset-mic`, `headphone-mic` | `ANALOG_MIC` |
 
+**The RM XML is always open to change.** If the per-GKV comparison (Step 4) shows
+a stub in the target ACDB for a GKV derived from the existing RM XML, the right fix
+may be to change the RM XML to use a different PAL device ID — one that maps to a
+GKV that already has a full graph in an available reference ACDB — rather than
+rebuilding the ACDB graph in QACT.
+
 ---
 
 ### Case B — PAL configs don't exist yet (new platform being ported)
