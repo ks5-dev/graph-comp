@@ -1,13 +1,25 @@
 """
-ACDB comparator CLI.
+ACDB comparator and I2S interface patcher CLI.
 
-Usage:
+Compare mode:
   python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK
   python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK  --device HEADPHONES
   python3 -m acdb_compare  ACDB_A  ACDB_B  --usecase PCM_LL_PLAYBACK  --verbose
-  python3 -m acdb_compare  ACDB_A  ACDB_B  --list-usecases
-  python3 -m acdb_compare  ACDB_A  ACDB_B  --list-devices
   python3 -m acdb_compare  ACDB_A           --dump-gkvs
+  python3 -m acdb_compare  --list-usecases
+  python3 -m acdb_compare  --list-devices
+
+Patch mode (modify I2S interface params in-place from a reference ACDB):
+  python3 -m acdb_compare  REF.acdb  OUT.acdb  --patch-i2s \
+      --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+  python3 -m acdb_compare  REF.acdb  --patch-i2s --dry-run \
+      --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+
+  --lpaif-type : 0=LPAIF  1=LPAIF_WSA  2=LPAIF_VA  3=LPAIF_RXTX  4=LPAIF_AXI
+  --intf-idx   : 0=PRIMARY  1=SECONDARY  2=TERTIARY  3=QUATERNARY
+  --sd-line-rx : sd_line for playback subgraphs (1=SD0  2=SD1  3=SD2  4=SD3)
+  --sd-line-tx : sd_line for capture  subgraphs (1=SD0  2=SD1  3=SD2  4=SD3)
+  --ws-src     : 1=INTERNAL (SoC master)  0=EXTERNAL (codec master)  [default: 1]
 """
 
 import argparse
@@ -20,6 +32,7 @@ from .comparator import compare
 from .reporter import print_report
 from .kvh2xml_defs import USECASE_TO_KV, DEVICE_TO_KV, kv_name, gkv_signature, device_kv
 from .spf_api import build_kb, _kb_path
+from .acdb_patcher import patch_i2s_params
 
 
 def _dump_gkvs(path: str) -> None:
@@ -86,6 +99,22 @@ def main(argv=None) -> int:
                    metavar="PATH",
                    help="Path to audioreach-graphservices repo (used with --build-kb)")
 
+    # --- patch-i2s mode ---
+    p.add_argument("--patch-i2s", action="store_true",
+                   help="Patch PARAM_ID_I2S_INTF_CFG fields in ACDB_A and write to ACDB_B")
+    p.add_argument("--lpaif-type", type=int, default=None, metavar="N",
+                   help="New lpaif_type value (0=LPAIF 1=WSA 2=VA 3=RXTX 4=AXI)")
+    p.add_argument("--intf-idx", type=int, default=None, metavar="N",
+                   help="New intf_idx value (0=PRIMARY 1=SECONDARY 2=TERTIARY 3=QUATERNARY)")
+    p.add_argument("--sd-line-rx", type=int, default=None, metavar="N",
+                   help="sd_line for playback subgraphs (1=SD0 2=SD1 3=SD2 4=SD3)")
+    p.add_argument("--sd-line-tx", type=int, default=None, metavar="N",
+                   help="sd_line for capture subgraphs (1=SD0 2=SD1 3=SD2 4=SD3)")
+    p.add_argument("--ws-src", type=int, default=1, metavar="N",
+                   help="ws_src (1=INTERNAL/SoC-master  0=EXTERNAL/codec-master)  [default: 1]")
+    p.add_argument("--dry-run", action="store_true",
+                   help="With --patch-i2s: show what would change but write nothing")
+
     args = p.parse_args(argv)
 
     if args.list_usecases:
@@ -116,6 +145,31 @@ def main(argv=None) -> int:
 
     if args.dump_gkvs:
         _dump_gkvs(args.acdb_a)
+        return 0
+
+    if args.patch_i2s:
+        missing = [f for f, v in [("--lpaif-type", args.lpaif_type),
+                                   ("--intf-idx",   args.intf_idx),
+                                   ("--sd-line-rx", args.sd_line_rx),
+                                   ("--sd-line-tx", args.sd_line_tx)] if v is None]
+        if missing:
+            print(f"Error: --patch-i2s requires: {', '.join(missing)}", file=sys.stderr)
+            return 1
+        output = args.acdb_b if not args.dry_run else None
+        if not args.dry_run and not output:
+            print("Error: --patch-i2s requires ACDB_B as output path (or use --dry-run)",
+                  file=sys.stderr)
+            return 1
+        patch_i2s_params(
+            input_path  = args.acdb_a,
+            output_path = output,
+            lpaif_type  = args.lpaif_type,
+            intf_idx    = args.intf_idx,
+            sd_line_rx  = args.sd_line_rx,
+            sd_line_tx  = args.sd_line_tx,
+            ws_src      = args.ws_src,
+            dry_run     = args.dry_run,
+        )
         return 0
 
     if not args.acdb_b:
