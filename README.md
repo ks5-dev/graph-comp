@@ -54,11 +54,13 @@ When porting audio support to a new platform, you need to start from a reference
 ACDB and change the hardware interface parameters (I2S interface index, SD line,
 LPAIF type) to match the new platform's wiring. The patcher does this in-place:
 
-- `--sync-params-from REF.acdb` — copy every param from REF that exists in TARGET
-  with the same size. Use `--param 0xXXXX` to filter to one specific param_id.
-- `--patch-i2s` — legacy convenience: patch `PARAM_ID_I2S_INTF_CFG` using
-  explicit field values (`--lpaif-type`, `--intf-idx`, `--sd-line-rx`, `--sd-line-tx`)
-  without needing a reference file.
+- `--patch-i2s` — patch `PARAM_ID_I2S_INTF_CFG` using explicit values derived
+  from the m4 `DEVICE_SG_ADD` params (`--lpaif-type`, `--intf-idx`, `--sd-line-rx`,
+  `--sd-line-tx`). Hardware wiring is platform-specific — values come from m4, not
+  from another ACDB.
+- `--sync-params-from REF.acdb` — copy codec calibration params from a
+  codec-matching reference into the target. Use after per-GKV comparison shows
+  codec param differences. Never use for I2S interface params.
 - `--dry-run` — preview what would change before writing.
 
 Both commands patch POOL bytes in-place. File size stays identical because only
@@ -545,70 +547,71 @@ handles missing GKVs and stub → full graph replacements.
 
 ---
 
-Use the patcher when the GKV already exists in both source and target (same graph
-structure) and you need to change specific parameter values.
+The two patcher commands serve different purposes — one for hardware wiring,
+one for codec calibration. Use the right one for the right job.
 
-### Generic param sync from a reference
+### `--patch-i2s` — hardware interface params (values come from m4, not from a reference)
 
-```bash
-# Preview what would change (dry run)
-python3 -m acdb_compare  TARGET.acdb  --sync-params-from  REF.acdb  --dry-run
-
-# Apply — copy all matching same-size params from REF into TARGET
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
-
-# Apply — sync only the I2S interface param
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb \
-    --param 0x08001019
-```
-
-**What it does:** For every `(miid, param_id, ckv)` that exists in both REF and
-TARGET with the same byte size, the REF bytes are written into TARGET's POOL.
-The file size stays identical — only POOL data bytes change, no index chunk is
-touched.
-
-**What it skips** (reported as "size mismatch/stub"):
-Params where the byte size differs between REF and TARGET. The most common case
-is a stub graph (e.g. 44B `DIGITAL_MIC PCM_RECORD` placeholder) in TARGET vs a
-full 60kB graph in REF. These require QACT to rebuild the graph from scratch.
-
-### I2S interface params — explicit values (no reference needed)
+`PARAM_ID_I2S_INTF_CFG` fields (`lpaif_type`, `intf_idx`, `sd_line_idx`, `ws_src`)
+are platform-specific hardware wiring. Their correct values come from the m4
+`DEVICE_SG_ADD` params, **not** from another platform's ACDB. Use `--patch-i2s`
+with explicit values:
 
 ```bash
-# Change all PARAM_ID_I2S_INTF_CFG entries to TERTIARY interface, SD0/SD1
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
-
-# Dry run first
+# Dry run — see what would change
 python3 -m acdb_compare  TARGET.acdb  --patch-i2s --dry-run \
     --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+
+# Apply
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
 ```
 
-**Field values:**
+**Field values — read from m4 `DEVICE_SG_ADD`:**
 
 | Flag | 0 | 1 | 2 | 3 | 4 |
 |------|---|---|---|---|---|
 | `--lpaif-type` | LPAIF | LPAIF_WSA | LPAIF_VA | LPAIF_RXTX | LPAIF_AXI |
 | `--intf-idx` | PRIMARY | SECONDARY | TERTIARY | QUATERNARY | — |
-| `--sd-line-rx/tx` | — | SD0 | SD1 | SD2 | SD3 |
+| `--sd-line-rx` (playback) | — | SD0 | SD1 | SD2 | SD3 |
+| `--sd-line-tx` (capture) | — | SD0 | SD1 | SD2 | SD3 |
 | `--ws-src` | EXTERNAL (codec master) | INTERNAL (SoC master) | — | — | — |
 
-`--sd-line-rx` is applied to playback subgraphs; `--sd-line-tx` to capture.
-If a pool entry is shared between playback and capture (the common case), `--sd-line-rx`
-is applied to both. Use QACT to adjust the capture sd_line if hardware requires
-a different value.
+### `--sync-params-from` — codec calibration params (values come from a codec-matching reference)
+
+After the per-GKV comparison (using `--usecase --device`) shows that codec
+calibration params differ between the target and a known-working codec reference,
+use `--sync-params-from` to copy them:
+
+```bash
+# Dry run — preview all param changes
+python3 -m acdb_compare  TARGET.acdb  --sync-params-from  CODEC_REF.acdb  --dry-run
+
+# Apply — copy all matching same-size params globally
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  CODEC_REF.acdb
+```
+
+**What it does**: for every `(miid, param_id, ckv)` that exists in both CODEC_REF
+and TARGET with the same byte size, the CODEC_REF bytes are written into TARGET's
+POOL — globally across all GKVs, no use-case filter.
+
+**What it skips** (reported as "size mismatch/stub"): params where the size differs
+(e.g. a 44B stub graph vs a 60kB full graph). Those require QACT.
+
+**Do NOT use `--sync-params-from` for I2S interface params.** Those are
+hardware-wiring specific to the new platform and must come from the m4, not from
+any reference ACDB. Use `--patch-i2s` for those.
 
 ### Verify after patching
 
-After patching, verify with the compare command. Only the changed params should
-differ:
-
 ```bash
-python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
-    --device DEVICERX_DEFAULT 2>&1 | grep -E 'SUMMARY|VERDICT|I2S_INTF|intf_idx|sd_line'
+python3 -m acdb_compare  OUT.acdb  CODEC_REF.acdb \
+    --usecase PCM_LL_PLAYBACK  --device HEADPHONES \
+    | grep -E 'SUMMARY|VERDICT|I2S_INTF'
 ```
 
-Expected: only `PARAM_ID_I2S_INTF_CFG` fields differ; all other params identical.
+Expected: only `PARAM_ID_I2S_INTF_CFG` fields differ (hardware wiring);
+all codec calibration params identical to the reference.
 
 ---
 
