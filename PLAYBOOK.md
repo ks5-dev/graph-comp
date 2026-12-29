@@ -231,43 +231,41 @@ filter. It syncs codec calibration, DSP params, everything. Params where sizes d
             Available ACDBs: audioreach-conf/qcom/qli/
 ```
 
-**Via CLI — sync all matching params from a reference:**
+**Via CLI — `--patch-i2s` for hardware interface (values from m4, never from a reference):**
 ```bash
-# Dry run first — see what would change
-python3 -m acdb_compare  TARGET.acdb  --sync-params-from  REF.acdb  --dry-run
-
-# Apply
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb
-
-# Filter to only the I2S interface param (0x08001019 = PARAM_ID_I2S_INTF_CFG)
-python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  REF.acdb \
-    --param 0x08001019
+# Values come from m4 DEVICE_SG_ADD: TERTIARY, SD0 playback, SD1 capture, SoC master
+python3 -m acdb_compare  TARGET.acdb  --patch-i2s --dry-run \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --patch-i2s \
+    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2
 ```
 
-**Via CLI — patch I2S interface with explicit values (no reference file needed):**
+**Via CLI — `--sync-params-from` for codec calibration (after per-GKV comparison shows diffs):**
 ```bash
-# TERTIARY MI2S, SD0 for playback, SD1 for capture, SoC is master
-python3 -m acdb_compare  REF.acdb  OUT.acdb  --patch-i2s \
-    --lpaif-type 0  --intf-idx 2  --sd-line-rx 1  --sd-line-tx 2  --ws-src 1
+# Copy codec calibration params from the codec-matching reference
+python3 -m acdb_compare  TARGET.acdb  --sync-params-from  CODEC_REF.acdb  --dry-run
+python3 -m acdb_compare  TARGET.acdb  OUT.acdb  --sync-params-from  CODEC_REF.acdb
 ```
 
 **When to use which:**
 
 | Scenario | Command |
 |----------|---------|
-| New platform, same-SoC reference — sync codec cal + hardware params together | `--sync-params-from REF.acdb` |
-| Only the I2S interface changed, source values known from m4 | `--patch-i2s --intf-idx N ...` |
-| Check exactly which params would change before applying | Either + `--dry-run` |
+| I2S interface params differ from m4 spec | `--patch-i2s` with values from m4 `DEVICE_SG_ADD` |
+| Codec calibration params differ from codec-matching reference | `--sync-params-from CODEC_REF.acdb` |
+| Check what would change before applying | Either + `--dry-run` |
+
+**Never use `--sync-params-from` for I2S params** — they are platform-specific wiring
+values that come from the m4, not from any other platform's ACDB.
 
 **What the patcher cannot do:**
-Stub graphs (pool size ≪ reference, e.g. 44B vs 60kB) cannot be synced
-in-place — the pool entry is too small to hold the full graph. These are
-flagged as "size mismatch/stub" and require QACT to rebuild.
+Stub graphs (44B placeholder vs 60kB full graph) cannot be synced in-place — flagged
+as "size mismatch/stub". Use QACT to copy the full GKV from the reference.
 
 **After patching — verify:**
 ```bash
-python3 -m acdb_compare  OUT.acdb  REF.acdb  --usecase PCM_LL_PLAYBACK \
-    --device DEVICERX_DEFAULT | grep -E 'SUMMARY|VERDICT|I2S_INTF'
+python3 -m acdb_compare  OUT.acdb  CODEC_REF.acdb  --usecase PCM_LL_PLAYBACK \
+    --device HEADPHONES | grep -E 'SUMMARY|VERDICT|I2S_INTF'
 # Expected: only PARAM_ID_I2S_INTF_CFG fields differ; all codec cal identical
 ```
 
